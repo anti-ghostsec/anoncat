@@ -30,6 +30,8 @@ SIGNED=$HERE/addresses.signed.json
 VALID_DAYS=365
 VPS_KEY=/home/nully/.ssh/anoncat-vps
 VPS_KNOWN=/home/nully/.ssh/known_hosts_vps
+# The VPS's public address, as its host key is saved (anoncat-failover install).
+VPS_IP=$(sed -n 's/^VPS_IP=//p' /etc/anoncat/failover.env 2>/dev/null)
 
 die() { echo "anoncat-addresses: $*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "run as root"
@@ -69,12 +71,13 @@ PY
 		;;
 	publish)
 		[[ -f $SIGNED ]] || die "nothing signed yet: anoncat-addresses sign"
+		[[ -n $VPS_IP ]] || die "no VPS_IP in /etc/anoncat/failover.env (anoncat-failover install)"
 		for d in "$DATA/public" "$DATA/cc/public"; do
 			[[ -d $(dirname "$d") ]] || continue
 			install -d -m 0700 -o anoncat -g anoncat "$d"
 			install -m 0600 -o anoncat -g anoncat "$SIGNED" "$d/addresses.json"
 		done
-		SSH="ssh -F /dev/null -i $VPS_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$VPS_KNOWN -o HostKeyAlias=89.124.252.184"
+		SSH="ssh -F /dev/null -i $VPS_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$VPS_KNOWN -o HostKeyAlias=$VPS_IP"
 		$SSH op@10.78.0.1 'cat > /tmp/anoncat-addresses.json && sudo sh -c "for d in /Drives/server/data/public /Drives/server/data/cc/public; do install -d -m 0700 -o anoncat -g anoncat \$d; install -m 0600 -o anoncat -g anoncat /tmp/anoncat-addresses.json \$d/addresses.json; done; rm -f /tmp/anoncat-addresses.json"' < "$SIGNED"
 		echo "published here and on the VPS; check: curl -s https://anoncat.cc/.well-known/anoncat/addresses.json"
 		;;
