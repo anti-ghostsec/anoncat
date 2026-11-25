@@ -5,13 +5,18 @@
 #   anoncat-failover install <vps-ip> <relay-ip> <relay-wg-port> <relay-wg-key>
 #                              set up this PC as the standby (safe to run again)
 #   anoncat-failover watch     the watcher (anoncat-failover.service runs it)
-#   anoncat-failover takeover  serve from here now (the watcher does this)
+#   anoncat-failover takeover [relay|direct]
+#                              serve from here now (the watcher does this)
 #   anoncat-failover giveback  hand serving back to the VPS (by hand only)
 #   anoncat-failover status
 #
-# The watcher takes over only when this PC AND the relay have both seen the
-# VPS fail to answer for FAILOVER_AFTER seconds (7 minutes by default), the
-# vault is unlocked and the relay tunnel is up. It never hands back on its own.
+# The watcher takes over when this PC AND the relay have both seen the VPS
+# fail to answer for FAILOVER_AFTER seconds (7 minutes by default), serving
+# through the relay. If the relay is down too, but the internet answers here,
+# it takes over after FAILOVER_DIRECT_AFTER (10 minutes) the way anoncat ran
+# before the relay: Proton's port forward, kept in DNS by anoncat-netd
+# ("direct"). While serving, it moves between the two as the relay comes and
+# goes. It never hands back to the VPS on its own.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -28,7 +33,7 @@ VPS_TUNNEL=10.78.0.1
 RELAY_TUNNEL=10.77.0.1
 HOME_RELAY_ADDR=10.77.0.2
 # The units that serve; masked here whenever the VPS is the one serving.
-UNITS="anoncat.service anoncat.socket anoncat-cc.service anoncat-cc.socket haproxy.service tor@anoncat.service"
+UNITS="anoncat.service anoncat.socket anoncat-cc.service anoncat-cc.socket haproxy.service tor@anoncat.service anoncat-netd.service"
 
 die() { echo "anoncat-failover: $*" >&2; exit 1; }
 log() { echo "$(date '+%F %T') $*"; }
@@ -40,6 +45,7 @@ load_env() {
 	# shellcheck disable=SC1090
 	. "$ENV"
 	FAILOVER_AFTER=${FAILOVER_AFTER:-420}
+	FAILOVER_DIRECT_AFTER=${FAILOVER_DIRECT_AFTER:-600}
 }
 
 state() { cat "$STATE" 2>/dev/null || echo vps; }
@@ -78,37 +84,87 @@ relay_sees_vps() {
 	if [[ -n $last_ok ]] && (( now - last_ok < 90 )); then echo up; else echo down; fi
 }
 
+# Whether the relay tunnel carries traffic: a WireGuard handshake in the
+# last 3 minutes (it renews every 2 while the relay answers).
+relay_alive() {
+	local last
+	last=$(wg show anoncat-relay latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+	[[ -n $last && $last != 0 ]] && (( $(date +%s) - last < 180 ))
+}
+
+# Whether this PC reaches the internet at all (through Proton): two big,
+# unrelated sites, either will do.
+internet_up() {
+	curl -sf -o /dev/null --max-time 10 https://cloudflare-dns.com/ \
+		|| curl -sf -o /dev/null --max-time 10 https://www.debian.org/
+}
+
 # --------------------------------------------------------------------- watch
 
 watch() {
 	load_env
-	local down_since=0 last_note= note now relay
-	log "watching $VPS_IP (takeover after ${FAILOVER_AFTER}s down, seen from here and from the relay)"
+	local down_since=0 direct_since=0 relay_lost=0 relay_back=0 last_note= note now relay st
+	log "watching $VPS_IP (through the relay after ${FAILOVER_AFTER}s down, direct after ${FAILOVER_DIRECT_AFTER}s if the relay is down too)"
 	while :; do
 		now=$(date +%s)
-		if [[ $(state) != vps ]]; then
-			note="serving: $(state); not watching"
+		st=$(state)
+		if [[ $st == home ]]; then
+			# Serving through the relay: if it stays unreachable, go direct.
+			if ! relay_alive; then
+				(( relay_lost )) || relay_lost=$now
+				note="serving through the relay, which is unreachable for $(( now - relay_lost ))s"
+				if (( now - relay_lost >= FAILOVER_AFTER )); then
+					log "$note: switching to direct"
+					"$0" switch direct || log "switch to direct failed"
+					relay_lost=0
+				fi
+			else
+				relay_lost=0; note="serving through the relay"
+			fi
+		elif [[ $st == home-direct ]]; then
+			# Serving direct: back to the relay once it answers steadily.
+			if relay_alive; then
+				(( relay_back )) || relay_back=$now
+				note="serving direct; the relay answers again for $(( now - relay_back ))s"
+				if (( now - relay_back >= 90 )); then
+					log "$note: switching to the relay"
+					"$0" switch relay || log "switch to the relay failed"
+					relay_back=0
+				fi
+			else
+				relay_back=0; note="serving direct (the relay is unreachable)"
+			fi
+		elif [[ $st != vps ]]; then
+			note="state: $st; not watching"
 		elif ! mountpoint -q "$DATA"; then
-			note="vault locked; can't take over"; down_since=0
+			note="vault locked; can't take over"; down_since=0; direct_since=0
 		elif home_sees_vps; then
-			note="VPS up"; down_since=0
+			note="VPS up"; down_since=0; direct_since=0
 		else
 			relay=$(relay_sees_vps)
 			case $relay in
-				up) note="VPS unreachable from here only (the relay sees it); waiting"; down_since=0 ;;
-				unknown) note="VPS unreachable from here, and the relay can't be asked; can't take over" ;;
+				up) note="VPS unreachable from here only (the relay sees it); waiting"; down_since=0; direct_since=0 ;;
+				unknown)
+					down_since=0
+					if internet_up; then
+						(( direct_since )) || direct_since=$now
+						note="VPS and relay both unreachable for $(( now - direct_since ))s, the internet works"
+						if (( now - direct_since >= FAILOVER_DIRECT_AFTER )); then
+							log "$note: taking over, direct"
+							take_over_logged direct
+							direct_since=0
+						fi
+					else
+						direct_since=0; note="no internet here; can't take over"
+					fi
+					;;
 				down)
+					direct_since=0
 					(( down_since )) || down_since=$now
 					note="VPS down for $(( now - down_since ))s (here and at the relay)"
 					if (( now - down_since >= FAILOVER_AFTER )); then
-						log "$note: taking over"
-						# Its own process: a failed step stops the takeover, not the watcher.
-						if "$0" takeover-auto; then
-							log "took over"
-						else
-							set_state failed
-							log "TAKEOVER FAILED; not trying again. See above; fix, then run: anoncat-failover takeover (or giveback)"
-						fi
+						log "$note: taking over, through the relay"
+						take_over_logged relay
 						down_since=0
 					fi
 					;;
@@ -121,17 +177,35 @@ watch() {
 	done
 }
 
+# Its own process: a failed step stops the takeover, not the watcher.
+take_over_logged() {
+	if "$0" takeover-auto "$1"; then
+		log "took over ($1)"
+	else
+		set_state failed
+		log "TAKEOVER FAILED; not trying again. See above; fix, then run: anoncat-failover takeover (or giveback)"
+	fi
+}
+
 # ------------------------------------------------------------------ takeover
 
 takeover() {
 	need_root
 	load_env
-	local mode=${1:-manual} s
+	# auto: from the watcher. way: relay, direct, or (by hand) whichever works.
+	local mode=$1 way=${2:-} s
 	s=$(state)
 	[[ $s == vps || ( $s == failed && $mode == manual ) ]] || die "this PC already serves (state: $s)"
 	mountpoint -q "$DATA" || die "the vault is locked"
 	[[ -f $DATA/vps/.pulled ]] || die "nothing pulled from the VPS yet"
-	ip link show anoncat-relay &>/dev/null || die "the relay tunnel (anoncat-relay) is down; people couldn't reach this PC"
+	if [[ -z $way ]]; then
+		if [[ $(relay_sees_vps) != unknown ]]; then way=relay; else way=direct; fi
+	fi
+	case $way in
+		relay) ip link show anoncat-relay &>/dev/null || die "the relay tunnel (anoncat-relay) is down; try: anoncat-failover takeover direct" ;;
+		direct) ip link show wg0 &>/dev/null || die "the VPN (wg0) is down; direct needs Proton's port forward" ;;
+		*) die "takeover: relay or direct, not $way" ;;
+	esac
 	[[ -x $DATA/vps/bin/anoncat ]] || die "no copy of the VPS's anoncat binary in $DATA/vps/bin"
 	set_state taking-over
 
@@ -167,7 +241,10 @@ takeover() {
 
 	step "Units"
 	systemctl unmask $UNITS >/dev/null 2>&1 || true
-	install -m 0644 "$FLIB"/units/*.service "$FLIB"/units/*.socket /etc/systemd/system/
+	install -m 0644 "$FLIB"/units/anoncat*.socket /etc/systemd/system/
+	for f in "$FLIB"/units/anoncat*.service; do
+		[[ $f == */anoncat-netd.service ]] || install -m 0644 "$f" /etc/systemd/system/
+	done
 	install -m 0644 "$FLIB/haproxy.cfg" /etc/haproxy/haproxy.cfg
 	systemctl daemon-reload
 
@@ -199,17 +276,14 @@ takeover() {
 	step "Check that it answers"
 	local ok=
 	for _ in $(seq 90); do
-		if curl -sk --max-time 5 --resolve "anoncat.gleeze.com:8449:$HOME_RELAY_ADDR" \
-			https://anoncat.gleeze.com:8449/_matrix/client/versions | grep -q versions; then
+		if curl -sk --max-time 5 --resolve "anoncat.gleeze.com:8443:127.0.0.1" \
+			https://anoncat.gleeze.com:8443/_matrix/client/versions | grep -q versions; then
 			ok=1; break
 		fi
 		sleep 2
 	done
 	[[ -n $ok ]] || die "anoncat doesn't answer here; DNS left alone (state: taking-over). See journalctl --namespace=anoncat -u anoncat"
-	log "anoncat answers through the router"
-
-	step "DNS: both names to the relay ($RELAY_IP)"
-	dns_to "$RELAY_IP"
+	log "anoncat answers"
 
 	step "Backups and certificates here"
 	install -d -m 0755 /etc/systemd/system/anoncat-backup.timer.d
@@ -217,8 +291,45 @@ takeover() {
 	systemctl daemon-reload
 	systemctl enable --now anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer >/dev/null 2>&1 || true
 
-	set_state home
-	log "this PC serves anoncat now. Hand back with: anoncat-failover giveback"
+	serve_via "$way"
+	log "this PC serves anoncat now ($way). Hand back with: anoncat-failover giveback"
+}
+
+# Points people at this PC: through the relay (DNS to it), or direct
+# (anoncat-netd keeps Proton's port forward and DNS current, as before the
+# relay). anoncat.cc needs a fixed port 443, so it's reachable only through
+# the relay; direct, it keeps running for the twins but stays out of DNS.
+serve_via() {
+	case $1 in
+		relay)
+			step "DNS: both names to the relay ($RELAY_IP)"
+			systemctl stop anoncat-netd.service 2>/dev/null || true
+			dns_to "$RELAY_IP"
+			set_state home
+			;;
+		direct)
+			step "Direct: Proton's port forward, DNS kept by anoncat-netd"
+			systemctl unmask anoncat-netd.service >/dev/null 2>&1 || true
+			install -m 0644 "$FLIB/units/anoncat-netd.service" /etc/systemd/system/anoncat-netd.service
+			# Direct mode: no relay address for netd.
+			echo "# anoncat-failover: netd runs direct (no relay)" > /etc/anoncat/relay.env
+			systemctl daemon-reload
+			systemctl restart anoncat-netd.service
+			set_state home-direct
+			;;
+	esac
+}
+
+# The watcher's switch between the two while this PC serves.
+switch() {
+	need_root
+	load_env
+	[[ $(state) == home || $(state) == home-direct ]] || die "this PC doesn't serve (state: $(state))"
+	case ${1:-} in
+		relay) relay_alive || die "the relay tunnel is down"; serve_via relay ;;
+		direct) serve_via direct ;;
+		*) die "switch relay|direct" ;;
+	esac
 }
 
 # Points anoncat.gleeze.com (Dynu, through anoncat-netd's code) and anoncat.cc
@@ -257,7 +368,7 @@ giveback() {
 	[[ $answer == GIVEBACK ]] || die "cancelled"
 
 	step "Stop here"
-	systemctl stop tor@anoncat.service haproxy.service anoncat-cc.service anoncat-cc.socket anoncat.service anoncat.socket
+	systemctl stop anoncat-netd.service tor@anoncat.service haproxy.service anoncat-cc.service anoncat-cc.socket anoncat.service anoncat.socket
 	systemctl disable anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer >/dev/null 2>&1 || true
 	systemctl stop anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer 2>/dev/null || true
 	rm -f /etc/systemd/system/anoncat-backup.timer.d/failover.conf
@@ -428,13 +539,12 @@ NFT
 		"$OPS/systemd/anoncat.service" > "$FLIB/units/anoncat.service"
 	cat > "$FLIB/units/anoncat.socket" <<'U'
 # anoncat while this PC serves (ops/failover): the router (haproxy) hands it
-# anoncat.gleeze.com's connections from the relay.
+# anoncat.gleeze.com's connections, from the relay or Proton's forward.
 [Unit]
 Description=anoncat Matrix homeserver socket
 
 [Socket]
 ListenStream=127.0.0.1:8443
-ListenStream=127.0.0.1:8448
 Backlog=1024
 NoDelay=true
 
@@ -446,8 +556,16 @@ U
 		-e 's|^\(InaccessiblePaths=.*\)$|\1 -/Drives/server/data/vps -/Drives/server/data/vps-cc-media|' \
 		"$OPS/vps/systemd/anoncat-cc.service" > "$FLIB/units/anoncat-cc.service"
 	install -m 0644 "$OPS/vps/systemd/anoncat-cc.socket" "$FLIB/units/anoncat-cc.socket"
+	# anoncat-netd, for serving direct (Proton's port forward): home's unit.
+	if [[ -f /etc/systemd/system/anoncat-netd.service.home ]]; then
+		install -m 0644 /etc/systemd/system/anoncat-netd.service.home "$FLIB/units/anoncat-netd.service"
+	else
+		install -m 0644 "$OPS/systemd/anoncat-netd.service" "$FLIB/units/anoncat-netd.service"
+	fi
+	echo "# anoncat-failover: netd runs direct (no relay)" > /etc/anoncat/relay.env
 	# The router: the relay's connections, both names, by the name asked for.
-	sed -e 's|^\tbind :::443 v4v6$|\tbind '"$HOME_RELAY_ADDR"':8449 transparent|' \
+	# Direct: anoncat-netd redirects Proton's forwarded port on wg0 to 8448.
+	sed -e 's|^\tbind :::443 v4v6$|\tbind '"$HOME_RELAY_ADDR"':8449 transparent\n\tbind :8448 interface wg0|' \
 		"$OPS/vps/router/haproxy.cfg" > "$FLIB/haproxy.cfg"
 	grep -q "bind $HOME_RELAY_ADDR:8449" "$FLIB/haproxy.cfg" || die "couldn't adapt the router's config"
 	command -v haproxy >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q haproxy >/dev/null
@@ -458,7 +576,7 @@ U
 [Service]
 Restart=always
 RestartSec=2
-RestrictNetworkInterfaces=lo anoncat-relay
+RestrictNetworkInterfaces=lo anoncat-relay wg0
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -622,8 +740,9 @@ shift || true
 case $cmd in
 	install) install_standby "$@" ;;
 	watch) need_root; watch ;;
-	takeover) takeover manual ;;
-	takeover-auto) takeover auto ;;
+	takeover) takeover manual "${1:-}" ;;
+	takeover-auto) takeover auto "${1:-}" ;;
+	switch) switch "$@" ;;
 	giveback) giveback ;;
 	status) need_root; status ;;
 	*) sed -n '2,15p' "$0"; exit 2 ;;

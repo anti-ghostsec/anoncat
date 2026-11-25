@@ -23,10 +23,20 @@ failover:   people ──▶ relay ──WireGuard inside Proton──▶ home
 - **The relay** (`anoncat-probe`, every 20 s) does the same from Iceland.
   Home reads its result through the tunnel, with a key that can only `cat`
   that one file.
-- Home takes over only when **both** have seen the VPS down for 7 minutes
-  (`FAILOVER_AFTER` in `/etc/anoncat/failover.env`), with the vault unlocked
-  and the relay tunnel up. If home alone can't reach the VPS, or the relay
-  can't be asked, nothing happens.
+- Home takes over **through the relay** when both have seen the VPS down for
+  7 minutes (`FAILOVER_AFTER` in `/etc/anoncat/failover.env`), with the vault
+  unlocked. If only home can't reach the VPS while the relay still sees it,
+  nothing happens.
+- If the relay can't be reached either, but the internet answers from home,
+  home takes over **direct** after 10 minutes (`FAILOVER_DIRECT_AFTER`). That
+  is the way anoncat ran before the relay: Proton's port forward, with
+  anoncat-netd keeping DNS on its address and port. It's always behind the
+  VPN, so the home address stays hidden. The relay only ever saved the
+  changing port. anoncat.cc needs port 443, so in direct mode it keeps
+  running for the twins but can't be reached from outside.
+- While home serves, it switches between the two on its own. If the relay's
+  tunnel has no handshake for 7 minutes, it goes direct. Once the relay is
+  back for 90 seconds, it returns to the relay.
 
 ## Only one copy serves
 
@@ -40,7 +50,7 @@ failover:   people ──▶ relay ──WireGuard inside Proton──▶ home
 - After a reboot the VPS's vault is locked anyway, so nothing serves until
   it's unlocked by hand.
 
-## What a takeover does (`anoncat-failover takeover`)
+## What a takeover does (`anoncat-failover takeover [relay|direct]`)
 
 1. Fences the VPS (above), and stops pulling from it.
 2. Installs the VPS's binary, then copies its config, secrets, certificates
@@ -51,7 +61,8 @@ failover:   people ──▶ relay ──WireGuard inside Proton──▶ home
 4. Starts both servers, haproxy on the relay tunnel (10.77.0.2:8449), and the
    three onions with their usual addresses.
 5. Once anoncat answers, points anoncat.gleeze.com (Dynu) and anoncat.cc
-   (Njalla, AAAA removed) at the relay.
+   (Njalla, AAAA removed) at the relay. In direct mode it starts anoncat-netd
+   instead, and haproxy also takes the forwarded port on wg0.
 6. Runs backups every 15 minutes, plus certificate renewal for both names.
 
 If a step fails, the state becomes `failed`, and the watcher doesn't try
