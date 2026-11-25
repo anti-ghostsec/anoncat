@@ -4,6 +4,10 @@
 #
 #   ssh root@<vps> bash -s < ops/relay/relay-setup
 #
+# For failover (ops/failover), pass the main server's address, and home's
+# probe key once home has one, as environment:
+#   ssh root@<vps> 'ANONCAT_WATCH_IP=<main-vps> ANONCAT_PROBE_KEY="ssh-ed25519 ..." bash -s' < ops/relay/relay-setup
+#
 # Safe to run again. Then, on the home server:
 #   sudo anoncat-relay <vps-address> 39214 <the PUB= key this prints>
 # and add the home key it prints here:
@@ -12,7 +16,7 @@ set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq -y -o Dpkg::Options::=--force-confold full-upgrade >/dev/null
-apt-get -qq -y install wireguard-tools nftables unattended-upgrades >/dev/null
+apt-get -qq -y install wireguard-tools nftables unattended-upgrades curl ca-certificates >/dev/null
 # No logs on disk: journald in RAM only, rsyslog gone.
 systemctl disable --now rsyslog.service rsyslog.socket syslog.socket 2>/dev/null || true
 apt-get -qq -y purge rsyslog >/dev/null || true
@@ -121,4 +125,67 @@ R
 chmod 0755 /usr/local/sbin/relay-peer
 systemctl enable wg-quick@relay.service >/dev/null 2>&1
 systemctl restart wg-quick@relay.service
+
+# Failover (ops/failover): this machine watches the main server from outside
+# home, so home only takes over when both see it down. Every 20 seconds it
+# fetches anoncat's versions page from the main server's address and notes
+# when that last worked; home reads the note through the tunnel with a key
+# that can do nothing else.
+install -d -m 0755 /etc/anoncat
+[ -n "${ANONCAT_WATCH_IP:-}" ] && echo "WATCH_IP=$ANONCAT_WATCH_IP" > /etc/anoncat/watch.env
+cat > /usr/local/sbin/anoncat-probe <<'P'
+#!/bin/bash
+# anoncat-probe: is the main server answering? Writes /run/anoncat-probe/state
+# ("last_ok=<epoch> last_try=<epoch>"), which home reads (ops/failover).
+set -u
+. /etc/anoncat/watch.env 2>/dev/null || exit 0
+[ -n "${WATCH_IP:-}" ] || exit 0
+S=/run/anoncat-probe/state
+mkdir -p /run/anoncat-probe
+last_ok=$(sed -n 's/.*last_ok=\([0-9]*\).*/\1/p' "$S" 2>/dev/null)
+now=$(date +%s)
+if curl -sf -o /dev/null --max-time 12 --resolve "anoncat.gleeze.com:443:$WATCH_IP" \
+	https://anoncat.gleeze.com/_matrix/client/versions; then
+	last_ok=$now
+fi
+echo "last_ok=${last_ok:-0} last_try=$now" > "$S.new" && mv -f "$S.new" "$S"
+P
+chmod 0755 /usr/local/sbin/anoncat-probe
+cat > /etc/systemd/system/anoncat-probe.service <<'U'
+[Unit]
+Description=Check that anoncat's main server answers
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anoncat-probe
+DynamicUser=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/anoncat-probe
+RuntimeDirectory=anoncat-probe
+RuntimeDirectoryPreserve=yes
+ProtectHome=yes
+PrivateTmp=yes
+U
+cat > /etc/systemd/system/anoncat-probe.timer <<'U'
+[Unit]
+Description=Check anoncat's main server every 20 seconds
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=20s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+U
+systemctl daemon-reload
+systemctl enable --now anoncat-probe.timer >/dev/null 2>&1
+# Home's probe key: it can only read the note, and only through the tunnel.
+if [ -n "${ANONCAT_PROBE_KEY:-}" ]; then
+	install -d -m 0700 /root/.ssh
+	touch /root/.ssh/authorized_keys
+	sed -i '/ anoncat-probe$/d' /root/.ssh/authorized_keys
+	echo "from=\"10.77.0.2\",command=\"cat /run/anoncat-probe/state\",restrict $(echo "$ANONCAT_PROBE_KEY" | awk '{print $1" "$2}') anoncat-probe" >> /root/.ssh/authorized_keys
+fi
 echo PUB=$(cat /etc/wireguard/relay.pub)

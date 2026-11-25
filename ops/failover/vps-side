@@ -1,0 +1,163 @@
+#!/bin/bash
+# vps-side: the VPS's part of automatic failover (ops/failover/README.md).
+# Run on the VPS as root, from a copy of ops/:
+#
+#   sudo ops/failover/vps-side
+#
+# Installs:
+#  - vps-fence, run every minute: once DNS shows that home has taken over
+#    (anoncat.gleeze.com or anoncat.cc no longer points here, according to
+#    two public resolvers, twice in a row), it stops anoncat, anoncat.cc,
+#    the router and the onions, and keeps them stopped. Only one copy of the
+#    server is ever reachable. `vps-fence release` (giveback) undoes it.
+#  - a copy of the anoncat binary and video helper in the vault (bin/), so
+#    home's standby always runs the same version as here.
+#  - anoncat.cc's database backups every 15 minutes, like anoncat's.
+# Safe to run again.
+set -euo pipefail
+
+OPS=$(cd "$(dirname "$0")/.." && pwd)
+DATA=/Drives/server/data
+LIB=/usr/local/lib/anoncat
+
+die() { echo "vps-side: $*" >&2; exit 1; }
+step() { echo; echo "== $*"; }
+
+[[ $EUID -eq 0 ]] || die "run as root"
+command -v python3 >/dev/null || die "python3 is missing"
+
+step "Fence"
+install -m 0755 "$OPS/failover/vps-fence" /usr/local/sbin/vps-fence
+install -d -m 0755 /etc/anoncat
+# Nothing that serves starts while the fence is up, whatever starts it
+# (an unlock, a restart, a reboot).
+for unit in anoncat.service anoncat.socket anoncat-cc.service anoncat-cc.socket haproxy.service tor@anoncat.service; do
+	install -d -m 0755 "/etc/systemd/system/$unit.d"
+	cat > "/etc/systemd/system/$unit.d/fence.conf" <<'UNIT'
+# vps-fence: stays stopped while home serves (ops/failover).
+[Unit]
+ConditionPathExists=!/etc/anoncat/fenced
+UNIT
+done
+cat > /etc/systemd/system/vps-fence.service <<'UNIT'
+[Unit]
+Description=Stop serving if anoncat's DNS has moved to the standby
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vps-fence check
+LogNamespace=anoncat
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+UNIT
+cat > /etc/systemd/system/vps-fence.timer <<'UNIT'
+[Unit]
+Description=Check every minute whether the standby has taken over
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNIT
+echo "vps-fence installed"
+
+step "Binary copy for the standby"
+cat > "$LIB/bin-copy" <<'SH'
+#!/bin/bash
+# Keeps a copy of the anoncat binary and video helper in the vault, where
+# home's pull fetches them (ops/failover/vps-side).
+set -euo pipefail
+D=/Drives/server/data/bin
+mountpoint -q /Drives/server/data || exit 0
+install -d -m 0700 -o anoncat -g anoncat "$D"
+for f in /usr/local/bin/anoncat /usr/local/lib/anoncat/anoncat-video; do
+	[[ -f $f ]] || continue
+	cmp -s "$f" "$D/$(basename "$f")" && continue
+	install -m 0700 -o anoncat -g anoncat "$f" "$D/.$(basename "$f").new"
+	mv -f "$D/.$(basename "$f").new" "$D/$(basename "$f")"
+	echo "copied $f"
+done
+SH
+chmod 0755 "$LIB/bin-copy"
+cat > /etc/systemd/system/anoncat-bin-copy.service <<UNIT
+[Unit]
+Description=Copy anoncat's binary into the vault for the standby
+ConditionPathIsMountPoint=$DATA
+
+[Service]
+Type=oneshot
+ExecStart=$LIB/bin-copy
+UNIT
+cat > /etc/systemd/system/anoncat-bin-copy.path <<'UNIT'
+[Unit]
+Description=Copy anoncat's binary into the vault whenever it changes
+
+[Path]
+PathChanged=/usr/local/bin/anoncat
+PathChanged=/usr/local/lib/anoncat/anoncat-video
+
+[Install]
+WantedBy=paths.target
+UNIT
+echo "anoncat-bin-copy installed"
+
+step "anoncat.cc's backups"
+CC_CONF=$DATA/cc/anoncat.toml
+if [[ -f $CC_CONF ]]; then
+	if ! grep -q '^admin_signal_execute' "$CC_CONF"; then
+		sed -i '/^database_backups_to_keep = /a admin_signal_execute = ["server backup-database"]' "$CC_CONF"
+		grep -q '^admin_signal_execute' "$CC_CONF" || die "couldn't add admin_signal_execute to $CC_CONF"
+		# It reads the config again on a reload.
+		systemctl reload anoncat-cc.service 2>/dev/null || true
+	fi
+	install -d -m 0700 -o anoncat -g anoncat "$DATA/cc/backups"
+	cat > /etc/systemd/system/anoncat-cc-backup.service <<UNIT
+[Unit]
+Description=Back up anoncat.cc's database
+Requisite=anoncat-cc.service
+After=anoncat-cc.service
+ConditionPathIsMountPoint=$DATA
+
+[Service]
+LimitCORE=0
+Type=oneshot
+Environment=ANONCAT_CONFIG=$CC_CONF ANONCAT_SERVICE=anoncat-cc.service ANONCAT_SOCKET=anoncat-cc.socket
+ExecStart=/usr/local/sbin/anoncat-backup run
+LogNamespace=anoncat
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+UNIT
+	cat > /etc/systemd/system/anoncat-cc-backup.timer <<'UNIT'
+[Unit]
+Description=Back up anoncat.cc's database every 15 minutes
+
+[Timer]
+# Two minutes after anoncat's own, so they don't run at once.
+OnCalendar=*:02/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+	echo "anoncat-cc-backup installed"
+fi
+
+systemctl daemon-reload
+systemctl enable --now vps-fence.timer anoncat-bin-copy.path >/dev/null
+[[ -f $CC_CONF ]] && systemctl enable --now anoncat-cc-backup.timer >/dev/null
+systemctl start anoncat-bin-copy.service
+echo
+echo "Done. vps-fence status:"
+/usr/local/sbin/vps-fence status

@@ -60,7 +60,8 @@ backup_dir() {
 
 # Backup IDs, newest last. The backup engine writes meta/<id> when a backup
 # is complete (meta/.<id>.tmp while it runs).
-backup_ids() { find "$1/meta" -maxdepth 1 -type f -regex '.*/[0-9]+' -printf '%f\n' 2>/dev/null | sort -n; }
+# No meta/ yet (before the first backup) is no backups, not an error.
+backup_ids() { { find "$1/meta" -maxdepth 1 -type f -regex '.*/[0-9]+' -printf '%f\n' 2>/dev/null || true; } | sort -n; }
 
 run() {
 	local dir before after waited=0
@@ -138,8 +139,11 @@ restore() {
 	[[ -d $db && ! -L $db ]] || die "database_path ($db) isn't a directory"
 
 	echo "This stops anoncat, moves the current database aside and restores backup ${id/#0/newest}."
-	read -rp "Type RESTORE to go on: " answer
-	[[ $answer == RESTORE ]] || die "cancelled"
+	# ANONCAT_RESTORE_YES=1: no question (failover takeover, ops/failover).
+	if [[ ${ANONCAT_RESTORE_YES:-} != 1 ]]; then
+		read -rp "Type RESTORE to go on: " answer
+		[[ $answer == RESTORE ]] || die "cancelled"
+	fi
 
 	systemctl stop "$SOCKET" "$SERVICE"
 	stamp=$(date +%Y%m%d-%H%M%S)

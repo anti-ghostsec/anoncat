@@ -1,0 +1,630 @@
+#!/bin/bash
+# anoncat-failover: automatic failover from the VPS to this (home) PC, and the
+# manual way back. See ops/failover/README.md. Run as root.
+#
+#   anoncat-failover install <vps-ip> <relay-ip> <relay-wg-port> <relay-wg-key>
+#                              set up this PC as the standby (safe to run again)
+#   anoncat-failover watch     the watcher (anoncat-failover.service runs it)
+#   anoncat-failover takeover  serve from here now (the watcher does this)
+#   anoncat-failover giveback  hand serving back to the VPS (by hand only)
+#   anoncat-failover status
+#
+# The watcher takes over only when this PC AND the relay have both seen the
+# VPS fail to answer for FAILOVER_AFTER seconds (7 minutes by default), the
+# vault is unlocked and the relay tunnel is up. It never hands back on its own.
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+DATA=/Drives/server/data
+LIB=/usr/local/lib/anoncat
+FLIB=$LIB/failover
+ENV=/etc/anoncat/failover.env
+STATE_DIR=/var/lib/anoncat-failover
+STATE=$STATE_DIR/state
+PROBE_KEY=/etc/anoncat/relay-probe-key
+VPS_KEY=/home/nully/.ssh/anoncat-vps
+VPS_KNOWN=/home/nully/.ssh/known_hosts_vps
+VPS_TUNNEL=10.78.0.1
+RELAY_TUNNEL=10.77.0.1
+HOME_RELAY_ADDR=10.77.0.2
+# The units that serve; masked here whenever the VPS is the one serving.
+UNITS="anoncat.service anoncat.socket anoncat-cc.service anoncat-cc.socket haproxy.service tor@anoncat.service"
+
+die() { echo "anoncat-failover: $*" >&2; exit 1; }
+log() { echo "$(date '+%F %T') $*"; }
+step() { echo; log "== $*"; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root"; }
+
+load_env() {
+	[[ -f $ENV ]] || die "not installed; run: anoncat-failover install ..."
+	# shellcheck disable=SC1090
+	. "$ENV"
+	FAILOVER_AFTER=${FAILOVER_AFTER:-420}
+}
+
+state() { cat "$STATE" 2>/dev/null || echo vps; }
+set_state() {
+	install -d -m 0700 "$STATE_DIR"
+	echo "$1" > "$STATE.new" && mv -f "$STATE.new" "$STATE"
+	date +%s > "$STATE_DIR/since"
+	# The panel shows where anoncat runs (read-only for anoncat).
+	if mountpoint -q "$DATA"; then
+		printf '{"serving":"%s","since":%s}\n' "$1" "$(date +%s)" > "$DATA/failover.json"
+		chown anoncat:anoncat "$DATA/failover.json" 2>/dev/null || true
+	fi
+}
+
+vps_ssh() {
+	timeout 40 ssh -F /dev/null -i "$VPS_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \
+		-o UserKnownHostsFile="$VPS_KNOWN" -o HostKeyAlias="$VPS_IP" "op@$VPS_TUNNEL" "$@"
+}
+
+# The VPS answering, seen from here (through Proton, like anyone else).
+home_sees_vps() {
+	curl -sf -o /dev/null --max-time 12 --resolve "anoncat.gleeze.com:443:$VPS_IP" \
+		https://anoncat.gleeze.com/_matrix/client/versions
+}
+
+# The relay's view: "up", "down" or "unknown" (relay unreachable or stale).
+relay_sees_vps() {
+	local out last_ok last_try now
+	out=$(timeout 20 ssh -F /dev/null -i "$PROBE_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 \
+		-b "$HOME_RELAY_ADDR" -o UserKnownHostsFile=/etc/anoncat/known_hosts_relay -o HostKeyAlias="$RELAY_IP" \
+		"root@$RELAY_TUNNEL" 2>/dev/null) || { echo unknown; return; }
+	last_ok=$(sed -n 's/.*last_ok=\([0-9]*\).*/\1/p' <<<"$out")
+	last_try=$(sed -n 's/.*last_try=\([0-9]*\).*/\1/p' <<<"$out")
+	now=$(date +%s)
+	[[ -n $last_try ]] && (( now - last_try < 90 )) || { echo unknown; return; }
+	if [[ -n $last_ok ]] && (( now - last_ok < 90 )); then echo up; else echo down; fi
+}
+
+# --------------------------------------------------------------------- watch
+
+watch() {
+	load_env
+	local down_since=0 last_note= note now relay
+	log "watching $VPS_IP (takeover after ${FAILOVER_AFTER}s down, seen from here and from the relay)"
+	while :; do
+		now=$(date +%s)
+		if [[ $(state) != vps ]]; then
+			note="serving: $(state); not watching"
+		elif ! mountpoint -q "$DATA"; then
+			note="vault locked; can't take over"; down_since=0
+		elif home_sees_vps; then
+			note="VPS up"; down_since=0
+		else
+			relay=$(relay_sees_vps)
+			case $relay in
+				up) note="VPS unreachable from here only (the relay sees it); waiting"; down_since=0 ;;
+				unknown) note="VPS unreachable from here, and the relay can't be asked; can't take over" ;;
+				down)
+					(( down_since )) || down_since=$now
+					note="VPS down for $(( now - down_since ))s (here and at the relay)"
+					if (( now - down_since >= FAILOVER_AFTER )); then
+						log "$note: taking over"
+						# Its own process: a failed step stops the takeover, not the watcher.
+						if "$0" takeover-auto; then
+							log "took over"
+						else
+							set_state failed
+							log "TAKEOVER FAILED; not trying again. See above; fix, then run: anoncat-failover takeover (or giveback)"
+						fi
+						down_since=0
+					fi
+					;;
+			esac
+		fi
+		# Log changes only (no per-check noise).
+		if [[ ${note%%for *} != "${last_note%%for *}" ]]; then log "$note"; fi
+		last_note=$note
+		sleep 30
+	done
+}
+
+# ------------------------------------------------------------------ takeover
+
+takeover() {
+	need_root
+	load_env
+	local mode=${1:-manual} s
+	s=$(state)
+	[[ $s == vps || ( $s == failed && $mode == manual ) ]] || die "this PC already serves (state: $s)"
+	mountpoint -q "$DATA" || die "the vault is locked"
+	[[ -f $DATA/vps/.pulled ]] || die "nothing pulled from the VPS yet"
+	ip link show anoncat-relay &>/dev/null || die "the relay tunnel (anoncat-relay) is down; people couldn't reach this PC"
+	[[ -x $DATA/vps/bin/anoncat ]] || die "no copy of the VPS's anoncat binary in $DATA/vps/bin"
+	set_state taking-over
+
+	step "Fence the VPS"
+	if vps_ssh 'sudo /usr/local/sbin/vps-fence fence "home took over"' 2>/dev/null; then
+		log "the VPS stopped serving"
+	else
+		log "the VPS can't be reached; it stops by itself once it sees DNS move"
+	fi
+
+	step "Stop pulling from the VPS"
+	systemctl disable --now anoncat-vps-pull.timer >/dev/null 2>&1 || true
+	systemctl stop anoncat-vps-pull.service 2>/dev/null || true
+
+	step "The VPS's binary, config, keys and certificates"
+	install -m 0755 "$DATA/vps/bin/anoncat" /usr/local/bin/anoncat.failover
+	mv -f /usr/local/bin/anoncat.failover /usr/local/bin/anoncat
+	if [[ -f $DATA/vps/bin/anoncat-video ]]; then
+		install -m 0755 "$DATA/vps/bin/anoncat-video" "$LIB/anoncat-video.failover"
+		mv -f "$LIB/anoncat-video.failover" "$LIB/anoncat-video"
+	fi
+	[[ -f $DATA/anoncat.toml.standby ]] || cp -a "$DATA/anoncat.toml" "$DATA/anoncat.toml.standby"
+	rsync -aHX --exclude=/.pulled --exclude=/bin/ "$DATA/vps/" "$DATA/"
+	# Only loopback here; the relay's connections arrive through the router.
+	sed -i 's/^address = \[.*\]$/address = ["127.0.0.1"]/' "$DATA/anoncat.toml"
+	install -d -m 0700 -o anoncat -g anoncat "$DATA/cc" "$DATA/cc/db"
+	if [[ -d $DATA/vps-cc-media ]]; then
+		install -d -m 0700 -o anoncat -g anoncat "$DATA/cc/db/media"
+		# Hard links: same files, no extra space.
+		cp -al "$DATA/vps-cc-media/." "$DATA/cc/db/media/" 2>/dev/null || rsync -a "$DATA/vps-cc-media/" "$DATA/cc/db/media/"
+	fi
+	chown -R anoncat:anoncat "$DATA/cc"
+
+	step "Units"
+	systemctl unmask $UNITS >/dev/null 2>&1 || true
+	install -m 0644 "$FLIB"/units/*.service "$FLIB"/units/*.socket /etc/systemd/system/
+	install -m 0644 "$FLIB/haproxy.cfg" /etc/haproxy/haproxy.cfg
+	systemctl daemon-reload
+
+	step "Restore anoncat.gleeze.com from the newest backup"
+	ANONCAT_RESTORE_YES=1 anoncat-backup restore 0
+
+	step "Restore anoncat.cc from the newest backup"
+	if [[ -d $DATA/cc/backups/meta ]] && ls "$DATA/cc/backups/meta" | grep -qE '^[0-9]+$'; then
+		ANONCAT_RESTORE_YES=1 ANONCAT_CONFIG=$DATA/cc/anoncat.toml ANONCAT_SERVICE=anoncat-cc.service \
+			ANONCAT_SOCKET=anoncat-cc.socket anoncat-backup restore 0
+	else
+		log "no anoncat.cc backup to restore; anoncat.cc stays down (anoncat.gleeze.com goes on)"
+	fi
+
+	step "Router and onions"
+	systemctl enable --now haproxy.service
+	install -d -m 0700 -o _tor-anoncat -g _tor-anoncat /var/lib/tor-instances/anoncat
+	local d
+	for pair in users:onion cc:cc panel:panel; do
+		d=/var/lib/tor-instances/anoncat/${pair#*:}
+		if [[ -d $DATA/tor-keys/${pair%%:*} ]]; then
+			rsync -a --delete "$DATA/tor-keys/${pair%%:*}/" "$d/"
+			chown -R _tor-anoncat:_tor-anoncat "$d"
+			chmod 0700 "$d"
+		fi
+	done
+	systemctl enable --now tor@anoncat.service || log "the onions didn't start; see journalctl -u tor@anoncat"
+
+	step "Check that it answers"
+	local ok=
+	for _ in $(seq 90); do
+		if curl -sk --max-time 5 --resolve "anoncat.gleeze.com:8449:$HOME_RELAY_ADDR" \
+			https://anoncat.gleeze.com:8449/_matrix/client/versions | grep -q versions; then
+			ok=1; break
+		fi
+		sleep 2
+	done
+	[[ -n $ok ]] || die "anoncat doesn't answer here; DNS left alone (state: taking-over). See journalctl --namespace=anoncat -u anoncat"
+	log "anoncat answers through the router"
+
+	step "DNS: both names to the relay ($RELAY_IP)"
+	dns_to "$RELAY_IP"
+
+	step "Backups and certificates here"
+	install -d -m 0755 /etc/systemd/system/anoncat-backup.timer.d
+	printf '[Timer]\nOnCalendar=\nOnCalendar=*:00/15\nRandomizedDelaySec=0\n' > /etc/systemd/system/anoncat-backup.timer.d/failover.conf
+	systemctl daemon-reload
+	systemctl enable --now anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer >/dev/null 2>&1 || true
+
+	set_state home
+	log "this PC serves anoncat now. Hand back with: anoncat-failover giveback"
+}
+
+# Points anoncat.gleeze.com (Dynu, through anoncat-netd's code) and anoncat.cc
+# (Njalla) at an address.
+dns_to() {
+	local ip=$1
+	runuser -u anoncat -- env ANONCAT_RELAY_IP="$ip" ANONCAT_DYNU_KEY_FILE=$DATA/secrets/dynu-key \
+		ANONCAT_STATE_FILE=$DATA/netd/address.json python3 -I -c '
+import importlib.util, time
+spec = importlib.util.spec_from_file_location("netd", "/usr/local/lib/anoncat/anoncat-netd.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.set_dns(m.RELAY_IP, 8448, pages=False)
+m.set_record(m.DIRECT_NODE, "A", {"ipv4Address": m.RELAY_IP})
+m.save_state({"vps": m.RELAY_IP, "relay": m.RELAY_IP, "ip": m.RELAY_IP, "port": 8448, "pages": False,
+              "layout": m.DNS_LAYOUT, "since": int(time.time())})
+print("anoncat.gleeze.com ->", m.RELAY_IP)
+' || log "anoncat.gleeze.com's DNS NOT changed (Dynu); fix by hand"
+	local v6=-
+	[[ $ip == "$VPS_IP" && -n ${VPS_IP6:-} ]] && v6=$VPS_IP6
+	"$LIB/njalla-dns" "$DATA/secrets/njalla-token" anoncat.cc A @ "$ip" AAAA @ "$v6" \
+		|| log "anoncat.cc's DNS NOT changed (Njalla); fix by hand"
+}
+
+# ------------------------------------------------------------------ giveback
+
+giveback() {
+	need_root
+	load_env
+	[[ $(state) != vps ]] || die "the VPS already serves"
+	mountpoint -q "$DATA" || die "the vault is locked"
+	vps_ssh true || die "can't reach the VPS through the tunnel"
+	vps_ssh 'mountpoint -q /Drives/server/data' || die "the VPS's vault is locked; unlock it there first"
+	echo "This stops anoncat here, copies its databases and new uploads to the VPS, starts it there and points DNS back."
+	read -rp "Type GIVEBACK to go on: " answer
+	[[ $answer == GIVEBACK ]] || die "cancelled"
+
+	step "Stop here"
+	systemctl stop tor@anoncat.service haproxy.service anoncat-cc.service anoncat-cc.socket anoncat.service anoncat.socket
+	systemctl disable anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer >/dev/null 2>&1 || true
+	systemctl stop anoncat-backup.timer anoncat-cc-backup.timer anoncat-tls-renew.timer anoncat-cc-tls-renew.timer 2>/dev/null || true
+	rm -f /etc/systemd/system/anoncat-backup.timer.d/failover.conf
+	systemctl disable haproxy.service tor@anoncat.service >/dev/null 2>&1 || true
+	mask_here
+
+	step "Copy the databases and new uploads to the VPS"
+	local SSH="ssh -F /dev/null -i $VPS_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o UserKnownHostsFile=$VPS_KNOWN -o HostKeyAlias=$VPS_IP"
+	vps_ssh 'sudo systemctl stop anoncat-cc.service anoncat-cc.socket anoncat.service anoncat.socket' || true
+	rsync -aHX --delete --chown=anoncat:anoncat --exclude=/media/ -e "$SSH" --rsync-path="sudo rsync" \
+		"$DATA/db/" "op@$VPS_TUNNEL:$DATA/db/"
+	rsync -aHX --chown=anoncat:anoncat -e "$SSH" --rsync-path="sudo rsync" \
+		"$DATA/db/media/" "op@$VPS_TUNNEL:$DATA/db/media/"
+	if [[ -d $DATA/cc/db ]]; then
+		rsync -aHX --delete --chown=anoncat:anoncat --exclude=/media/ -e "$SSH" --rsync-path="sudo rsync" \
+			"$DATA/cc/db/" "op@$VPS_TUNNEL:$DATA/cc/db/"
+		[[ -d $DATA/cc/db/media ]] && rsync -aHX --chown=anoncat:anoncat -e "$SSH" --rsync-path="sudo rsync" \
+			"$DATA/cc/db/media/" "op@$VPS_TUNNEL:$DATA/cc/db/media/"
+	fi
+	# Certificates renewed here meanwhile.
+	rsync -aHX --chown=anoncat:anoncat -e "$SSH" --rsync-path="sudo rsync" "$DATA/tls/" "op@$VPS_TUNNEL:$DATA/tls/"
+	rsync -aHX --chown=anoncat:anoncat -e "$SSH" --rsync-path="sudo rsync" "$DATA/cc/tls/" "op@$VPS_TUNNEL:$DATA/cc/tls/"
+
+	step "Start on the VPS"
+	vps_ssh 'sudo /usr/local/sbin/vps-fence release'
+	local ok=
+	for _ in $(seq 90); do
+		if curl -sf -o /dev/null --max-time 5 --resolve "anoncat.gleeze.com:443:$VPS_IP" \
+			https://anoncat.gleeze.com/_matrix/client/versions; then
+			ok=1; break
+		fi
+		sleep 2
+	done
+	[[ -n $ok ]] || die "anoncat doesn't answer on the VPS; DNS still points here. Look at it there (journalctl --namespace=anoncat -u anoncat), or start here again: anoncat-failover takeover"
+
+	step "DNS back to the VPS ($VPS_IP)"
+	dns_to "$VPS_IP"
+
+	step "Pull from the VPS again"
+	systemctl enable --now anoncat-vps-pull.timer >/dev/null
+	set_state vps
+	log "the VPS serves anoncat again; this PC is the standby"
+}
+
+mask_here() {
+	local unit f
+	for unit in $UNITS; do
+		f=/etc/systemd/system/$unit
+		[[ -f $f && ! -L $f ]] && rm -f "$f"
+	done
+	systemctl daemon-reload
+	systemctl mask $UNITS >/dev/null
+}
+
+# ------------------------------------------------------------------- install
+
+install_standby() {
+	need_root
+	[[ $# -eq 4 ]] || die "usage: $0 install <vps-ip> <relay-ip> <relay-wg-port> <relay-wg-key>"
+	local vps=$1 relay=$2 port=$3 key=$4
+	local OPS
+	OPS=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+	[[ -f $OPS/vps/router/haproxy.cfg ]] || die "run it from the repository (ops/failover/anoncat-failover)"
+	for a in "$vps" "$relay"; do [[ $a =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "$a isn't an IPv4 address"; done
+	mountpoint -q "$DATA" || die "the vault is locked; run: anoncat-vault unlock"
+	[[ $(state) == vps ]] || die "this PC serves right now (state: $(state))"
+
+	step "Settings"
+	install -d -m 0755 /etc/anoncat "$FLIB" "$FLIB/units"
+	local v6
+	v6=$(vps_ssh "ip -6 addr show scope global | sed -n 's/.*inet6 \([0-9a-f:]*\)\/.*/\1/p' | head -1" 2>/dev/null || true)
+	cat > "$ENV" <<E
+# anoncat-failover (ops/failover). FAILOVER_AFTER: seconds the VPS must be
+# down, seen from here and from the relay, before this PC takes over.
+VPS_IP=$vps
+VPS_IP6=$v6
+RELAY_IP=$relay
+FAILOVER_AFTER=420
+E
+	echo "$ENV"
+
+	step "Relay tunnel, with new keys"
+	# Nothing of the tunnel before the 1984 breach is reused.
+	if [[ ! -f /etc/anoncat/relay-rekeyed ]]; then
+		rm -f /etc/wireguard/anoncat-relay.key
+		touch /etc/anoncat/relay-rekeyed
+	fi
+	[[ $port =~ ^[0-9]{1,5}$ ]] || die "$port isn't a port"
+	[[ $key =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "$key isn't a WireGuard public key"
+	ip link show wg0 &>/dev/null || die "wg0 is down; bring the VPN up first"
+	[[ $(ip route get "$relay" 2>/dev/null) == *"dev wg0"* ]] || die "$relay isn't routed through wg0; refusing, it would see the home address"
+	install -d -m 0700 /etc/wireguard
+	( umask 077; [[ -f /etc/wireguard/anoncat-relay.key ]] || wg genkey > /etc/wireguard/anoncat-relay.key )
+	wg pubkey < /etc/wireguard/anoncat-relay.key > /etc/anoncat/relay.pub
+	# As ops/install/anoncat-relay writes it: only answers to the relay's
+	# connections go back through it (priority 80, ahead of NetworkManager's
+	# 88/89), and its own packets may only leave inside Proton (wg0).
+	cat > /etc/wireguard/anoncat-relay.conf <<CONF
+# Written by anoncat-failover. The tunnel to the relay VPS.
+[Interface]
+PrivateKey = $(cat /etc/wireguard/anoncat-relay.key)
+Address = $HOME_RELAY_ADDR/32
+MTU = 1340
+Table = off
+PostUp = ip route replace default dev %i table 51877
+PostUp = ip rule add from $HOME_RELAY_ADDR lookup 51877 priority 80
+PostUp = nft -f /etc/anoncat/relay-guard.nft
+PreDown = ip rule del from $HOME_RELAY_ADDR lookup 51877 priority 80 || true
+PreDown = nft delete table inet anoncat-relay-guard || true
+
+[Peer]
+PublicKey = $key
+Endpoint = $relay:$port
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+CONF
+	chmod 0600 /etc/wireguard/anoncat-relay.conf
+	cat > /etc/anoncat/relay-guard.nft <<NFT
+table inet anoncat-relay-guard
+delete table inet anoncat-relay-guard
+table inet anoncat-relay-guard {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		ip daddr $relay udp dport $port oifname != "wg0" counter drop
+	}
+}
+NFT
+	install -d -m 0755 /etc/systemd/system/wg-quick@anoncat-relay.service.d
+	printf '[Unit]\n# Inside Proton'"'"'s tunnel, so after it.\nAfter=sys-subsystem-net-devices-wg0.device\n' \
+		> /etc/systemd/system/wg-quick@anoncat-relay.service.d/anoncat.conf
+	# The relay's connections in (the router listens there during a takeover).
+	local rule="iifname \"anoncat-relay\" ip daddr $HOME_RELAY_ADDR tcp dport 8449 accept"
+	if ! grep -qF "$rule" /etc/nftables.conf; then
+		cp -p /etc/nftables.conf /etc/nftables.conf.before-failover
+		sed -i "s|^\(\s*\)iif \"lo\" accept$|&\n\1# anoncat: connections the relay passes down its tunnel\n\1$rule|" /etc/nftables.conf
+		grep -qF "$rule" /etc/nftables.conf || die "couldn't add the input rule to /etc/nftables.conf"
+		nft -c -f /etc/nftables.conf || die "/etc/nftables.conf no longer parses; the original is /etc/nftables.conf.before-failover"
+	fi
+	nft list chain inet filter input | grep -qF "$rule" || nft add rule inet filter input "$rule"
+	systemctl unmask wg-quick@anoncat-relay.service >/dev/null 2>&1 || true
+	systemctl daemon-reload
+	systemctl enable wg-quick@anoncat-relay.service >/dev/null
+	systemctl restart wg-quick@anoncat-relay.service
+	# Through FerroOS's kill switch, beside the VPS tunnel.
+	install -d -m 0755 /etc/systemd/system/anoncat-allow-out.service.d
+	printf '[Service]\nExecStart=\nExecStart=%s/allow-out anoncat-vps anoncat-relay\n' "$LIB" \
+		> /etc/systemd/system/anoncat-allow-out.service.d/relay.conf
+	systemctl daemon-reload
+	systemctl restart anoncat-allow-out.service
+	echo "home's tunnel key: $(cat /etc/anoncat/relay.pub)"
+
+	step "Probe key (reads the relay's view of the VPS, nothing else)"
+	[[ -f $PROBE_KEY ]] || ssh-keygen -q -t ed25519 -N "" -C anoncat-probe -f "$PROBE_KEY"
+	chmod 0600 "$PROBE_KEY"
+	touch /etc/anoncat/known_hosts_relay
+
+	step "Tools"
+	install -m 0755 "$OPS/failover/anoncat-failover" /usr/local/sbin/anoncat-failover
+	install -m 0755 "$OPS/backup/anoncat-backup" /usr/local/sbin/anoncat-backup
+	install -m 0755 "$OPS/vps/njalla-dns" "$LIB/njalla-dns"
+	install -m 0644 "$OPS/anoncat-netd.py" "$LIB/anoncat-netd.py"
+
+	step "Units for serving from here (masked until a takeover)"
+	# anoncat: home's unit (VPN-only network, CPU and memory limits for this
+	# PC), without netd, and kept out of anoncat.cc's files.
+	sed -e '/^Wants=anoncat-netd.service$/d' \
+		-e 's|^\(InaccessiblePaths=.*\)$|\1 -/Drives/server/data/cc/db -/Drives/server/data/cc/media -/Drives/server/data/vps -/Drives/server/data/vps-cc-media|' \
+		"$OPS/systemd/anoncat.service" > "$FLIB/units/anoncat.service"
+	cat > "$FLIB/units/anoncat.socket" <<'U'
+# anoncat while this PC serves (ops/failover): the router (haproxy) hands it
+# anoncat.gleeze.com's connections from the relay.
+[Unit]
+Description=anoncat Matrix homeserver socket
+
+[Socket]
+ListenStream=127.0.0.1:8443
+ListenStream=127.0.0.1:8448
+Backlog=1024
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target
+U
+	# anoncat.cc: the VPS's unit, with this PC's network and CPU limits.
+	sed -e 's|^RestrictNetworkInterfaces=.*$|RestrictNetworkInterfaces=lo wg0 anoncat-relay\nBindReadOnlyPaths=/etc/anoncat/resolv.conf:/etc/resolv.conf\nCPUAffinity=0-3|' \
+		-e 's|^\(InaccessiblePaths=.*\)$|\1 -/Drives/server/data/vps -/Drives/server/data/vps-cc-media|' \
+		"$OPS/vps/systemd/anoncat-cc.service" > "$FLIB/units/anoncat-cc.service"
+	install -m 0644 "$OPS/vps/systemd/anoncat-cc.socket" "$FLIB/units/anoncat-cc.socket"
+	# The router: the relay's connections, both names, by the name asked for.
+	sed -e 's|^\tbind :::443 v4v6$|\tbind '"$HOME_RELAY_ADDR"':8449 transparent|' \
+		"$OPS/vps/router/haproxy.cfg" > "$FLIB/haproxy.cfg"
+	grep -q "bind $HOME_RELAY_ADDR:8449" "$FLIB/haproxy.cfg" || die "couldn't adapt the router's config"
+	command -v haproxy >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q haproxy >/dev/null
+	haproxy -c -q -f "$FLIB/haproxy.cfg" || die "haproxy refuses the config"
+	install -d -m 0755 /etc/systemd/system/haproxy.service.d
+	cat > /etc/systemd/system/haproxy.service.d/anoncat.conf <<'U'
+# Only while this PC serves anoncat (ops/failover).
+[Service]
+Restart=always
+RestartSec=2
+RestrictNetworkInterfaces=lo anoncat-relay
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+CPUAffinity=0-3
+U
+	# The onions: the VPS's keys (in the vault), started only on takeover.
+	if [[ ! -d /etc/tor/instances/anoncat ]]; then
+		/usr/sbin/tor-instance-create anoncat >/dev/null
+	fi
+	cat > /etc/tor/instances/anoncat/torrc <<'T'
+# anoncat's onions while this PC serves (ops/failover); the same addresses
+# as on the VPS, with its keys from the vault.
+SocksPort 0
+HiddenServiceDir /var/lib/tor-instances/anoncat/onion
+HiddenServicePort 80 127.0.0.1:8451
+HiddenServicePoWDefensesEnabled 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceMaxStreams 64
+HiddenServiceMaxStreamsCloseCircuit 1
+
+HiddenServiceDir /var/lib/tor-instances/anoncat/cc
+HiddenServicePort 80 127.0.0.1:9451
+HiddenServicePoWDefensesEnabled 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceMaxStreams 64
+HiddenServiceMaxStreamsCloseCircuit 1
+
+HiddenServiceDir /var/lib/tor-instances/anoncat/panel
+HiddenServicePort 80 127.0.0.1:8450
+HiddenServicePoWDefensesEnabled 1
+HiddenServiceMaxStreams 32
+T
+	# anoncat.cc's certificate renewal (as on the VPS) and backups, for
+	# while this PC serves.
+	cat > "$LIB/anoncat-cc-tls" <<'SH'
+#!/bin/bash
+# anoncat-cc-tls: keep anoncat.cc's certificate current (DNS-01 through
+# Njalla). Run by anoncat-cc-tls-renew.service.
+set -euo pipefail
+TLS=/Drives/server/data/cc/tls
+export NJALLA_TOKEN_FILE=/Drives/server/data/secrets/njalla-token
+args=(--accept-tos --path "$TLS" --email admin@anoncat.cc --dns njalla --dns.resolvers 1.1.1.1:53 --domains anoncat.cc)
+lego "${args[@]}" renew --days 30 --renew-hook "/usr/bin/touch $TLS/renewed"
+chown -R anoncat:anoncat "$TLS"
+if [[ -f $TLS/renewed ]]; then
+	rm -f "$TLS/renewed"
+	systemctl reload-or-restart anoncat-cc.service || true
+fi
+SH
+	chmod 0755 "$LIB/anoncat-cc-tls"
+	cat > /etc/systemd/system/anoncat-cc-tls-renew.service <<'U'
+[Unit]
+Description=Renew anoncat.cc's certificate
+RequiresMountsFor=/Drives/server/data
+ConditionPathIsMountPoint=/Drives/server/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/anoncat/anoncat-cc-tls
+ProtectSystem=strict
+ReadWritePaths=/Drives/server/data/cc/tls
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+LimitCORE=0
+U
+	cat > /etc/systemd/system/anoncat-cc-tls-renew.timer <<'U'
+[Unit]
+Description=Renew anoncat.cc's certificate daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+U
+	cat > /etc/systemd/system/anoncat-cc-backup.service <<U
+[Unit]
+Description=Back up anoncat.cc's database
+Requisite=anoncat-cc.service
+After=anoncat-cc.service
+ConditionPathIsMountPoint=$DATA
+
+[Service]
+LimitCORE=0
+Type=oneshot
+Environment=ANONCAT_CONFIG=$DATA/cc/anoncat.toml ANONCAT_SERVICE=anoncat-cc.service ANONCAT_SOCKET=anoncat-cc.socket
+ExecStart=/usr/local/sbin/anoncat-backup run
+LogNamespace=anoncat
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+U
+	cat > /etc/systemd/system/anoncat-cc-backup.timer <<'U'
+[Unit]
+Description=Back up anoncat.cc's database every 15 minutes
+
+[Timer]
+OnCalendar=*:02/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+U
+	# Nothing serves from here until a takeover.
+	systemctl daemon-reload
+	systemctl disable --now haproxy.service tor@anoncat.service >/dev/null 2>&1 || true
+	[[ $(state) == vps ]] && mask_here
+
+	step "The watcher"
+	cat > /etc/systemd/system/anoncat-failover.service <<'U'
+[Unit]
+Description=Take over from anoncat's VPS if it goes down (ops/failover)
+After=network-online.target wg-quick@anoncat-relay.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/anoncat-failover watch
+Restart=always
+RestartSec=30
+LogNamespace=anoncat
+CPUAffinity=0-3
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+U
+	systemctl daemon-reload
+	systemctl enable anoncat-failover.service >/dev/null
+	systemctl restart anoncat-failover.service
+	[[ -f $STATE ]] || set_state vps
+
+	echo
+	echo "Standby ready. On the relay, through the tunnel, add home's keys:"
+	echo "  relay-peer $(cat /etc/anoncat/relay.pub)"
+	echo "  ANONCAT_WATCH_IP=$vps ANONCAT_PROBE_KEY=\"$(cat "$PROBE_KEY.pub")\" bash -s < ops/relay/relay-setup"
+	echo "and save the relay's host key: ssh-keyscan -t ed25519 $RELAY_TUNNEL | sed 's/^[^ ]*/$relay/' > /etc/anoncat/known_hosts_relay"
+}
+
+status() {
+	load_env
+	echo "serving: $(state) since $(date -d "@$(cat "$STATE_DIR/since" 2>/dev/null || echo 0)" '+%F %T')"
+	echo -n "VPS seen from here: "; home_sees_vps && echo up || echo DOWN
+	echo "VPS seen from the relay: $(relay_sees_vps)"
+	echo -n "relay tunnel: "; ip link show anoncat-relay &>/dev/null && echo up || echo DOWN
+	echo -n "vault: "; mountpoint -q "$DATA" && echo unlocked || echo LOCKED
+	if [[ -f $DATA/vps/.pulled ]]; then
+		echo "last pull from the VPS: $(( ($(date +%s) - $(cat "$DATA/vps/.pulled")) / 60 )) minutes ago"
+	fi
+}
+
+cmd=${1:-}
+shift || true
+case $cmd in
+	install) install_standby "$@" ;;
+	watch) need_root; watch ;;
+	takeover) takeover manual ;;
+	takeover-auto) takeover auto ;;
+	giveback) giveback ;;
+	status) need_root; status ;;
+	*) sed -n '2,15p' "$0"; exit 2 ;;
+esac

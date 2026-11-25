@@ -1,0 +1,164 @@
+#!/usr/bin/python3 -I
+"""vps-fence: keep the VPS from serving once the standby has taken over.
+
+    vps-fence check            (every minute, from vps-fence.timer)
+    vps-fence fence REASON     stop serving now and stay stopped
+    vps-fence release          serve again (giveback does this)
+    vps-fence status
+
+check asks two public DNS-over-HTTPS resolvers for anoncat.gleeze.com and
+anoncat.cc. If both resolvers answer and neither answer contains one of
+this machine's addresses, for either name, on two checks in a row, home
+has taken over (ops/failover/anoncat-failover), and this machine fences
+itself. A resolver that fails or answers nothing never counts: only clear
+evidence that the names point elsewhere does.
+"""
+import ipaddress, json, os, subprocess, sys, time, urllib.request
+
+NAMES = ("anoncat.gleeze.com", "anoncat.cc")
+RESOLVERS = (
+    "https://cloudflare-dns.com/dns-query?name={}&type=A",
+    "https://dns.google/resolve?name={}&type=A",
+)
+FENCED = "/etc/anoncat/fenced"
+STRIKES = "/run/vps-fence/strikes"
+# After a release, DNS takes a while to point back here: no fencing meanwhile.
+HOLD = "/etc/anoncat/fence-hold-until"
+HOLD_SECS = 20 * 60
+NEEDED = 2
+UNITS = ("tor@anoncat.service", "haproxy.service", "anoncat-cc.service", "anoncat-cc.socket",
+         "anoncat.service", "anoncat.socket")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def own_addresses():
+    out = subprocess.run(["ip", "-j", "addr"], capture_output=True, text=True, check=True).stdout
+    found = set()
+    for link in json.loads(out):
+        for a in link.get("addr_info", []):
+            if a.get("scope") == "global":
+                found.add(a["local"])
+    return found
+
+
+def resolve(url, name):
+    req = urllib.request.Request(url.format(name), headers={"Accept": "application/dns-json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        reply = json.load(r)
+    if reply.get("Status") != 0:
+        return None
+    ips = set()
+    for ans in reply.get("Answer", []):
+        if ans.get("type") == 1:
+            try:
+                ips.add(str(ipaddress.IPv4Address(ans["data"])))
+            except ValueError:
+                pass
+    return ips or None
+
+
+def moved_names():
+    """Names that every resolver agrees point away from this machine."""
+    mine = own_addresses()
+    moved = []
+    for name in NAMES:
+        answers = []
+        for url in RESOLVERS:
+            try:
+                answers.append(resolve(url, name))
+            except Exception as e:
+                log(f"{name}: resolver failed: {e}")
+                answers.append(None)
+        if all(a is not None for a in answers) and all(not (a & mine) for a in answers):
+            moved.append((name, sorted(set().union(*answers))))
+    return moved
+
+
+def strikes(n=None):
+    if n is None:
+        try:
+            with open(STRIKES) as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+    os.makedirs(os.path.dirname(STRIKES), exist_ok=True)
+    with open(STRIKES, "w") as f:
+        f.write(str(n))
+
+
+def fence(reason):
+    os.makedirs(os.path.dirname(FENCED), exist_ok=True)
+    with open(FENCED, "w") as f:
+        f.write(f"{int(time.time())} {reason}\n")
+    subprocess.run(["systemctl", "stop", *UNITS], check=False)
+    log(f"fenced: {reason}")
+
+
+def release():
+    try:
+        os.unlink(FENCED)
+    except FileNotFoundError:
+        pass
+    strikes(0)
+    with open(HOLD, "w") as f:
+        f.write(str(int(time.time()) + HOLD_SECS))
+    subprocess.run(["systemctl", "start", "anoncat.socket", "anoncat.service", "anoncat-cc.socket",
+                    "anoncat-cc.service", "haproxy.service", "tor@anoncat.service"], check=False)
+    log("released: serving again")
+
+
+def check():
+    if os.path.exists(FENCED):
+        # Fenced already: make sure nothing came back.
+        active = [u for u in UNITS if subprocess.run(["systemctl", "is-active", "-q", u]).returncode == 0]
+        if active:
+            subprocess.run(["systemctl", "stop", *active], check=False)
+            log(f"still fenced; stopped {' '.join(active)}")
+        return
+    try:
+        with open(HOLD) as f:
+            if time.time() < int(f.read().strip()):
+                return
+    except (OSError, ValueError):
+        pass
+    moved = moved_names()
+    if not moved:
+        if strikes():
+            log("DNS points here again")
+        strikes(0)
+        return
+    n = strikes() + 1
+    strikes(n)
+    desc = "; ".join(f"{name} -> {','.join(ips)}" for name, ips in moved)
+    log(f"DNS points elsewhere ({desc}), {n}/{NEEDED}")
+    if n >= NEEDED:
+        fence(f"DNS moved: {desc}")
+
+
+def status():
+    if os.path.exists(FENCED):
+        with open(FENCED) as f:
+            stamp, _, reason = f.read().strip().partition(" ")
+        print(f"FENCED since {time.strftime('%F %T', time.localtime(int(stamp)))}: {reason}")
+    else:
+        print(f"serving (DNS strikes: {strikes()}/{NEEDED})")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "check":
+        check()
+    elif cmd == "fence":
+        fence(" ".join(sys.argv[2:]) or "by hand")
+    elif cmd == "release":
+        release()
+    elif cmd == "status":
+        status()
+    else:
+        raise SystemExit(__doc__.strip())
+
+
+main()

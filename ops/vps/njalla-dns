@@ -3,7 +3,8 @@
 
     njalla-dns <token-file> <domain> TYPE NAME CONTENT [TYPE NAME CONTENT ...]
 
-NAME is "@" for the domain itself. Each (TYPE, NAME) given ends with exactly
+NAME is "@" for the domain itself; CONTENT "-" removes every TYPE record
+of NAME. Each (TYPE, NAME) given ends with exactly
 that one record (TTL 300): added if missing, changed if different, extra
 copies removed; for CAA, TXT and MX, the exact record is added if missing
 and the others are left alone. Records not named are left alone. Uses Njalla's API
@@ -40,6 +41,12 @@ def main():
     records = call(token, "list-records", domain=domain).get("records", [])
     for rtype, name, content in wanted:
         same = [r for r in records if r["type"] == rtype and r["name"] == name]
+        if content == "-":
+            # "-": no record of this type and name at all.
+            for r in same:
+                call(token, "remove-record", domain=domain, id=r["id"])
+                print(f"removed {rtype} {name} {r['content']}")
+            continue
         if rtype in MULTI:
             # Several records of this type belong together (CAA: issue and
             # issuewild): only an exact one counts, and the others stay.

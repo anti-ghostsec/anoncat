@@ -10,8 +10,10 @@
 # here listens. Where things land, in this PC's vault:
 #   backups/        the VPS's database backups, mirrored (restore from here)
 #   db/media/       uploads, added to what's here (nothing deleted)
-#   vps/            the VPS's config, secrets, certificates, onion keys and
-#                   anoncat.cc's backups, apart from this PC's own
+#   vps/            the VPS's config, secrets, certificates, onion keys,
+#                   binary (bin/) and anoncat.cc's backups, apart from this
+#                   PC's own
+#   vps-cc-media/   anoncat.cc's uploads (added to, nothing deleted)
 # Prints the key line for the VPS at the end; safe to run again.
 set -euo pipefail
 
@@ -49,6 +51,9 @@ pull() { rsync -aHX --chown=anoncat:anoncat --partial-dir=.rsync-partial -e "\$S
 pull --delete "\$R:backups/" "\$DATA/backups/"
 # Uploads: added here, never deleted here (this PC is also the archive).
 pull --exclude=.rsync-partial "\$R:db/media/" "\$DATA/db/media/"
+# anoncat.cc's uploads, the same way, beside (used by a failover takeover).
+pull --exclude=.rsync-partial "\$R:cc/db/media/" "\$DATA/vps-cc-media/" 2>/dev/null \\
+	|| echo "no anoncat.cc media yet"
 # Everything small: config, secrets, certificates, onion keys, anoncat.cc's
 # config and backups. Not the live databases (backups cover those).
 install -d -m 0700 -o anoncat -g anoncat "\$DATA/vps"
