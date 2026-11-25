@@ -54,7 +54,8 @@ MemorySwapMax=1G
 # Hardening: nothing outside the vault is writable.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/Drives/server/data
+# The archive (home's media folder, mounted over the tunnel) takes old uploads.
+ReadWritePaths=/Drives/server/data -/Drives/server/archive-home
 # The helpers' secrets and state aren't the server's: a compromised server
 # can't repoint DNS or take over the Pages repository, or change its own
 # certificate.

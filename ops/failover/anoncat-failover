@@ -269,7 +269,7 @@ giveback() {
 	vps_ssh 'sudo systemctl stop anoncat-cc.service anoncat-cc.socket anoncat.service anoncat.socket' || true
 	rsync -aHX --delete --chown=anoncat:anoncat --exclude=/media/ -e "$SSH" --rsync-path="sudo rsync" \
 		"$DATA/db/" "op@$VPS_TUNNEL:$DATA/db/"
-	rsync -aHX --chown=anoncat:anoncat -e "$SSH" --rsync-path="sudo rsync" \
+	rsync -aHX --chown=anoncat:anoncat --exclude=/.anoncat-archive -e "$SSH" --rsync-path="sudo rsync" \
 		"$DATA/db/media/" "op@$VPS_TUNNEL:$DATA/db/media/"
 	if [[ -d $DATA/cc/db ]]; then
 		rsync -aHX --delete --chown=anoncat:anoncat --exclude=/media/ -e "$SSH" --rsync-path="sudo rsync" \
