@@ -401,6 +401,11 @@ struct Item {
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
 		let (tx, rx) = mpsc::channel(QUEUE);
+		let config = &args.server.config;
+		let own = std::iter::once(config.server_name.to_string())
+			.chain(config.twin_of.as_ref().map(ToString::to_string))
+			.collect();
+		_ = OWN_SERVERS.set(own);
 		Ok(Arc::new(Self {
 			services: args.services.clone(),
 			settings_map: args.db["anoncat_settings"].clone(),
@@ -695,6 +700,22 @@ pub async fn models(&self) -> Result<Vec<Model>> {
 #[implement(Service)]
 async fn model(&self, configured: &str, vision: bool) -> Result<String> {
 	if configured != "auto" {
+		// Venice passes some models on to the company that makes them,
+		// which keeps what it gets: those are refused even when chosen.
+		if self.settings().ai_service == "venice" {
+			let listed = self.models().await?;
+			let private = match listed.iter().find(|m| m.id == configured) {
+				| Some(model) => model.private,
+				| None => !venice::passed_on(configured),
+			};
+			if !private {
+				return Err!(
+					"The model {configured} is passed on by the AI service to the company that \
+					 makes it, which keeps what it's sent; pick one Venice runs itself in Settings"
+				);
+			}
+		}
+
 		return Ok(configured.to_owned());
 	}
 
@@ -816,12 +837,190 @@ static IDS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 	.expect("valid regex")
 });
 
+/// This server's own names (its own and its twin's), set when the service is
+/// built: a bare mention of one is masked like any server named in an ID.
+static OWN_SERVERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Links to people and rooms written as links: `https://matrix.to/#/...`,
+/// percent-encoded or not, and `matrix:u/...` URIs.
+static LINKS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+	Regex::new(r"(?i)https?://matrix\.to/#/([^\s<>()\[\]{}'`]+)|\bmatrix:(u|r|roomid|e)/([^\s<>()\[\]{}'`?]+)")
+		.expect("valid regex")
+});
+
+/// Matrix links turned into the bare IDs they point at, so the ID masking
+/// finds them: `https://matrix.to/#/%40bob%3Aexample.org` becomes
+/// `@bob:example.org`.
+fn decode_links(text: &str) -> std::borrow::Cow<'_, str> {
+	if !text.contains("matrix") {
+		return std::borrow::Cow::Borrowed(text);
+	}
+
+	LINKS.replace_all(text, |c: &regex::Captures<'_>| {
+		if let Some(path) = c.get(1) {
+			// The ID, then perhaps /$event and ?via=...: each part is an ID.
+			let path = path.as_str().split('?').next().unwrap_or_default();
+			return path
+				.split('/')
+				.map(percent_decode)
+				.collect::<Vec<_>>()
+				.join(" ");
+		}
+
+		let sigil = match c[2].to_ascii_lowercase().as_str() {
+			| "u" => '@',
+			| "r" => '#',
+			| "e" => '$',
+			| _ => '!',
+		};
+		let id = percent_decode(&c[3]);
+		format!("{sigil}{}", id.split('/').next().unwrap_or_default())
+	})
+}
+
+/// `%XX` sequences decoded; anything not valid UTF-8 afterwards is kept as
+/// written.
+fn percent_decode(text: &str) -> String {
+	let bytes = text.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		let hex = |b: u8| char::from(b).to_digit(16);
+		if bytes[i] == b'%'
+			&& let (Some(&a), Some(&b)) = (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2)))
+			&& let (Some(a), Some(b)) = (hex(a), hex(b))
+		{
+			out.push(u8::try_from(a * 16 + b).unwrap_or(b'?'));
+			i = i.saturating_add(3);
+			continue;
+		}
+		out.push(bytes[i]);
+		i = i.saturating_add(1);
+	}
+
+	String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// The servers in the IDs of a text, with this server's own names.
+fn servers_in(text: &str) -> Vec<String> {
+	let mut servers: Vec<String> = OWN_SERVERS.get().cloned().unwrap_or_default();
+	for id in IDS.find_iter(text) {
+		let id = id.as_str();
+		let server = match id.strip_prefix("mxc://") {
+			| Some(rest) => rest.split('/').next(),
+			| None => id.split_once(':').map(|(_, server)| server),
+		};
+		if let Some(server) = server {
+			// Without a port: "x.org:8448" is "x.org".
+			let host = server.split(':').next().unwrap_or(server);
+			if host.contains('.') && !servers.iter().any(|s| s.eq_ignore_ascii_case(host)) {
+				servers.push(host.to_owned());
+			}
+		}
+	}
+
+	servers
+}
+
+/// Each of `servers` written bare, as a whole name, replaced by `with`.
+fn mask_servers(text: &str, servers: &[String], with: &str) -> String {
+	let mut text = text.to_owned();
+	for server in servers {
+		let Ok(re) = Regex::new(&format!(r"(?i)(^|[^A-Za-z0-9\-]){}($|[^A-Za-z0-9\-])", regex::escape(server)))
+		else {
+			continue;
+		};
+		// Twice: the same pattern can't match two names that share the
+		// character between them.
+		for _ in 0..2 {
+			text = re.replace_all(&text, format!("${{1}}{with}${{2}}")).into_owned();
+		}
+	}
+
+	text
+}
+
+/// What the AI is sent of a text people wrote: user IDs, room IDs, aliases,
+/// event IDs and media links become `@someone` and `#a-room`, Matrix links
+/// to them too, and the servers they're on, written bare, `a-server`.
 fn pseudonymize(text: &str) -> String {
-	IDS.replace_all(text, |c: &regex::Captures<'_>| match c[0].as_bytes()[0] {
+	let text = decode_links(text);
+	let servers = servers_in(&text);
+	let masked = IDS.replace_all(&text, |c: &regex::Captures<'_>| match c[0].as_bytes()[0] {
 		| b'@' => "@someone",
 		| _ => "#a-room",
-	})
-	.into_owned()
+	});
+
+	mask_servers(&masked, &servers, "a-server")
+}
+
+/// Each display name in `names` (name, then what it's replaced with) written
+/// in `text`, as a whole word, replaced. Names shorter than three characters
+/// are left: they'd hit ordinary words.
+fn hide_names(text: &str, names: &[(String, String)]) -> String {
+	let mut text = text.to_owned();
+	for (name, with) in names {
+		let name = name.trim();
+		if name.chars().count() < 3 || !text.contains(name) {
+			continue;
+		}
+		let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+		let mut out = String::with_capacity(text.len());
+		let mut rest = text.as_str();
+		while let Some(at) = rest.find(name) {
+			let before = rest[..at].chars().next_back();
+			let after = rest[at.saturating_add(name.len())..].chars().next();
+			let edge = |inner: Option<char>, outer: Option<char>| !word(inner) || !word(outer);
+			out.push_str(&rest[..at]);
+			if edge(name.chars().next(), before) && edge(name.chars().next_back(), after) {
+				out.push_str(with);
+			} else {
+				out.push_str(name);
+			}
+			rest = &rest[at.saturating_add(name.len())..];
+		}
+		out.push_str(rest);
+		text = out;
+	}
+
+	text
+}
+
+/// The display names of `users` that this server knows, each with whose it
+/// is, longest first so a name inside another goes last.
+#[implement(Service)]
+async fn display_names(&self, users: &[&UserId]) -> Vec<(String, OwnedUserId)> {
+	let mut names: Vec<(String, OwnedUserId)> = Vec::new();
+	for &user in users {
+		if let Ok(name) = self.services.profile.displayname(user).await
+			&& !names.iter().any(|(n, _)| *n == name)
+		{
+			names.push((name, user.to_owned()));
+		}
+	}
+
+	names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+	names
+}
+
+/// The people a message mentions, by `m.mentions`, and its sender.
+fn people_in(sender: &UserId, content: &Value) -> Vec<OwnedUserId> {
+	let mut people = vec![sender.to_owned()];
+	for id in content["m.mentions"]["user_ids"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.take(20)
+	{
+		if let Ok(id) = UserId::parse(id)
+			&& !people.contains(&id)
+		{
+			people.push(id);
+		}
+	}
+
+	people
 }
 
 fn excerpt(text: &str) -> String { text.chars().take(EXCERPT).collect() }
@@ -978,18 +1177,25 @@ async fn check_batch(&self, items: Vec<Item>) -> Result {
 async fn check_messages(&self, settings: &Settings, key: &str, messages: Vec<Message>) -> Result {
 	let model = self.model(&settings.text_model, false).await?;
 	let mut aliases = Aliases::default();
-	let list: Vec<Value> = messages
-		.iter()
-		.enumerate()
-		.map(|(n, m)| {
-			serde_json::json!({
-				"n": n.saturating_add(1),
-				"from": aliases.user(m.item.sender.as_str()),
-				"room": aliases.room(m.item.room_id.as_str()),
-				"text": pseudonymize(&excerpt(&m.body)),
-			})
-		})
-		.collect();
+	let mut list: Vec<Value> = Vec::with_capacity(messages.len());
+	for (n, m) in messages.iter().enumerate() {
+		// The sender's and the mentioned people's display names are written
+		// in a message as often as their IDs are.
+		let people = people_in(&m.item.sender, &m.item.content);
+		let people: Vec<&UserId> = people.iter().map(|u| &**u).collect();
+		let names: Vec<(String, String)> = self
+			.display_names(&people)
+			.await
+			.into_iter()
+			.map(|(name, user)| (name, aliases.user(user.as_str())))
+			.collect();
+		list.push(serde_json::json!({
+			"n": n.saturating_add(1),
+			"from": aliases.user(m.item.sender.as_str()),
+			"room": aliases.room(m.item.room_id.as_str()),
+			"text": pseudonymize(&hide_names(&excerpt(&m.body), &names)),
+		}));
+	}
 	let list = serde_json::to_string(&list)?;
 
 	let system = format!(
@@ -1002,7 +1208,7 @@ async fn check_messages(&self, settings: &Settings, key: &str, messages: Vec<Mes
 		 number>,\"category\":\"spam|scam|harassment|threat|doxxing|csam|illegal|other\",\"\
 		 severity\":\"low|medium|high\",\"reason\":\"<one short sentence>\"}}]}}. Reply \
 		 {{\"flags\":[]}} when nothing breaks them.{guidance}",
-		rules = settings.rules,
+		rules = pseudonymize(&settings.rules),
 		guidance = guidance_block(&settings),
 	);
 
@@ -1272,7 +1478,12 @@ async fn image_verdict(
 			"Check this image.".into(),
 		),
 		| None if !fallback => return Ok(None),
-		| None => (vec![Part::Image { mime: mime.to_owned(), data: content }], "Check this image.".into()),
+		// Sent as it is, it would carry its location, camera and the like:
+		// a picture from another server was never cleaned here.
+		| None => {
+			let data = crate::media::strip::strip_metadata(&content).unwrap_or(content);
+			(vec![Part::Image { mime: mime.to_owned(), data }], "Check this image.".into())
+		},
 	};
 
 	let model = self.model(&settings.vision_model, true).await?;
@@ -1296,7 +1507,7 @@ fn image_system(settings: &Settings) -> String {
 		 Reply with only JSON: {{\"verdict\":\"ok|questionable|bad\",\"category\":\"<short \
 		 word>\",\"reason\":\"<one short sentence>\"}}. Say \"bad\" only when the image clearly \
 		 breaks the rules or the law; \"questionable\" when a person should look.{guidance}",
-		rules = settings.rules,
+		rules = pseudonymize(&settings.rules),
 		guidance = guidance_block(settings),
 	)
 }
@@ -1736,5 +1947,29 @@ mod tests {
 			pseudonymize("see !OGEhHVWSdvArJzumhm1vuPMbF1zZz8rwk2ZiC0AWdvU and mxc://x.org/AbC"),
 			"see #a-room and #a-room"
 		);
+	}
+
+	#[test]
+	fn links_and_bare_server_names_too() {
+		assert_eq!(
+			pseudonymize("join at matrix.org: https://matrix.to/#/%23help%3Amatrix.org?via=matrix.org"),
+			"join at a-server: #a-room"
+		);
+		assert_eq!(
+			pseudonymize("ping matrix:u/bob:x.org on x.org:8448 or media.x.org, not x.org.uk"),
+			"ping @someone on a-server:8448 or media.a-server, not a-server.uk"
+		);
+	}
+
+	#[test]
+	fn display_names_only_as_whole_words() {
+		let names = [("Bob".to_owned(), "U1".to_owned()), ("Al".to_owned(), "U2".to_owned())];
+		assert_eq!(super::hide_names("Bob, Bobcat and Al", &names), "U1, Bobcat and Al");
+	}
+
+	#[test]
+	fn links_decode_to_ids() {
+		assert_eq!(super::decode_links("https://matrix.to/#/%21r%3Ax.org/%24e"), "!r:x.org $e");
+		assert_eq!(super::percent_decode("%40a%3Ab%zz"), "@a:b%zz");
 	}
 }

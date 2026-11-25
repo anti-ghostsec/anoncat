@@ -7,7 +7,7 @@
 
 use futures::TryStreamExt;
 use ruma::{RoomId, api::Direction, events::TimelineEventType};
-use tuwunel_core::{Result, implement, trace, utils::stream::TryReadyExt};
+use tuwunel_core::{Result, implement, trace, utils::stream::TryReadyExt, warn};
 use tuwunel_matrix::{
 	Event,
 	pdu::{PduCount, PduEvent},
@@ -20,7 +20,10 @@ use super::{ExtractBody, RawPduId, bias_count};
 /// State events are preserved, and locally sent events remain unless
 /// `delete_local_events` is set. Forward extremities are untouched, while
 /// search, relation, and retained-original data are removed for each deleted
-/// event; an error can stop the operation after partial progress.
+/// event, and the moderation's record of the event's media links and its
+/// sender's post count. An event that can't be read is left where it is and
+/// counted, and the purge goes on past it; a database error can still stop
+/// the operation after partial progress.
 #[implement(super::Service)]
 pub async fn purge_history(
 	&self,
@@ -57,21 +60,24 @@ where
 
 	let prefix = start.shortroomid();
 
-	self.db
+	let (purged, unreadable) = self
+		.db
 		.pduid_pdu
 		.raw_stream_from(&start)
 		.ready_try_take_while(move |kv| {
 			let (key, _) = *kv;
 			Ok(key.starts_with(&prefix) && RawPduId::from(key).pdu_count() < until)
 		})
-		.try_fold(0_usize, async |purged, (key, value)| {
-			let pdu = serde_json::from_slice::<PduEvent>(value)?;
+		.try_fold((0_usize, 0_usize), async |(purged, unreadable), (key, value)| {
+			let Ok(pdu) = serde_json::from_slice::<PduEvent>(value) else {
+				return Ok((purged, unreadable.saturating_add(1)));
+			};
 
 			if pdu.state_key.is_some()
 				|| (!delete_local_events && self.services.globals.user_is_local(&pdu.sender))
 				|| keep(&pdu)
 			{
-				return Ok(purged);
+				return Ok((purged, unreadable));
 			}
 
 			let mut txn = self.db.db.txn();
@@ -105,9 +111,17 @@ where
 
 			self.services.retention.purge_original(&event_id);
 
+			self.services.moderation.forget_event(&pdu);
+
 			trace!(?event_id, ?room_id, "Purged");
 
-			Ok(purged.saturating_add(1))
+			Ok((purged.saturating_add(1), unreadable))
 		})
-		.await
+		.await?;
+
+	if unreadable > 0 {
+		warn!(%room_id, unreadable, "Purge passed over events it couldn't read");
+	}
+
+	Ok(purged)
 }

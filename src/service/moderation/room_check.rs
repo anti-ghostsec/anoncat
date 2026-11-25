@@ -17,7 +17,7 @@ use std::{
 
 use futures::StreamExt;
 use ruma::{
-	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId,
+	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 	events::{TimelineEventType, room::join_rules::JoinRule},
 };
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ use tuwunel_core::{
 use tuwunel_matrix::{Event, PduEvent, pdu::PduCount};
 
 use super::{
-	Aliases, SETTINGS_KEY, Service, Settings, pseudonymize, text_field,
+	Aliases, SETTINGS_KEY, Service, Settings, hide_names, pseudonymize, text_field,
 	venice::{self, Part, json_in},
 };
 
@@ -317,11 +317,25 @@ async fn check_room(
 		messages.reverse();
 	}
 
+	// Their display names, written in what they say to each other, are
+	// replaced like their IDs.
+	let mut senders: Vec<&UserId> = Vec::new();
+	for (sender, _) in &messages {
+		if !senders.contains(&&**sender) {
+			senders.push(sender);
+		}
+	}
+	let names: Vec<(String, String)> = self
+		.display_names(&senders)
+		.await
+		.into_iter()
+		.map(|(name, user)| (name, aliases.user(user.as_str())))
+		.collect();
 	let latest: Vec<Value> = messages
 		.iter()
 		.map(|(sender, body)| {
 			let text: String = body.chars().take(MESSAGE_CHARS).collect();
-			json!({ "from": aliases.user(sender.as_str()), "text": pseudonymize(&text) })
+			json!({ "from": aliases.user(sender.as_str()), "text": pseudonymize(&hide_names(&text, &names)) })
 		})
 		.collect();
 	let room = json!({
@@ -350,7 +364,7 @@ async fn check_room(
 		 alone are fine, and so are quiet rooms. Reply with only JSON: \
 		 {{\"verdict\":\"ok|questionable|bad\",\"category\":\"csam|drugs|weapons|fraud|hacking|\
 		 extremism|spam|other\",\"reason\":\"<one short sentence>\"}}.{guidance}",
-		rules = settings.rules,
+		rules = pseudonymize(&settings.rules),
 		guidance = super::guidance_block(&settings),
 	);
 

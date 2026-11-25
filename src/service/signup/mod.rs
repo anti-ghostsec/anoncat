@@ -27,7 +27,9 @@ const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 const SESSION_MAX: Duration = Duration::from_secs(8 * 60 * 60);
 const SESSIONS_MAX: usize = 4096;
 const TOKEN_LENGTH: usize = 32;
-const HOUR: Duration = Duration::from_secs(60 * 60);
+/// Hourly limits are counted over windows this long.
+const WINDOW: Duration = Duration::from_secs(10 * 60);
+const WINDOWS_PER_HOUR: u32 = 6;
 
 pub struct Service {
 	captchas: Mutex<HashMap<String, Pending>>,
@@ -244,19 +246,23 @@ impl Session {
 	}
 }
 
-/// Counts one more in `times`, or says `per_hour` were already counted in
-/// the last hour (0: no limit).
+/// Counts one more in `times`, or says the limit was reached (0: no limit).
+///
+/// An hourly limit is kept as a sixth of it in any [`WINDOW`] (rounded up):
+/// the same number an hour, but someone using it all up, by asking for
+/// pictures over and over or by making accounts, shuts everyone else out
+/// for minutes rather than for the rest of the hour.
 fn within_hour(times: &Mutex<VecDeque<Instant>>, per_hour: u32) -> bool {
 	let now = Instant::now();
 	let mut times = times.lock().expect("locked");
 	while times
 		.front()
-		.is_some_and(|&at| now.duration_since(at) >= HOUR)
+		.is_some_and(|&at| now.duration_since(at) >= WINDOW)
 	{
 		times.pop_front();
 	}
 
-	let limit = usize::try_from(per_hour).unwrap_or(usize::MAX);
+	let limit = usize::try_from(per_hour.div_ceil(WINDOWS_PER_HOUR)).unwrap_or(usize::MAX);
 	if per_hour > 0 && times.len() >= limit {
 		return false;
 	}
@@ -325,20 +331,25 @@ mod tests {
 	#[test]
 	fn captchas_handed_out_count_against_the_hour() {
 		let service = service();
-		assert!(service.captcha(2).is_some());
-		assert!(service.captcha_for("s", 2).is_some());
-		assert!(service.captcha(2).is_none());
-		assert!(service.captcha_for("s", 2).is_none());
+		// 12 an hour is 2 in ten minutes.
+		assert!(service.captcha(12).is_some());
+		assert!(service.captcha_for("s", 12).is_some());
+		assert!(service.captcha(12).is_none());
+		assert!(service.captcha_for("s", 12).is_none());
 		assert!(service.captcha(0).is_some());
 	}
 
 	#[test]
 	fn signups_stop_at_the_limit() {
 		let service = service();
-		assert!(service.allow_signup(2));
-		assert!(service.allow_signup(2));
-		assert!(!service.allow_signup(2));
+		assert!(service.allow_signup(12));
+		assert!(service.allow_signup(12));
+		assert!(!service.allow_signup(12));
 		assert!(service.allow_signup(0));
+		// A limit under six an hour still lets one through.
+		let service = self::service();
+		assert!(service.allow_signup(1));
+		assert!(!service.allow_signup(1));
 	}
 
 	#[test]

@@ -161,6 +161,29 @@ pub fn check_rate_limit(&self, client: IpAddr) -> Result {
 	check_bucket_at(&self.ratelimiter, client, rate, burst, Instant::now())
 }
 
+/// Forgets the buckets that have refilled: a client is held only while it's
+/// being limited. Returns how many went.
+#[implement(Service)]
+pub fn trim_rate_limits(&self) -> usize {
+	let config = &self.services.server.config;
+	let rate = f64::from(config.rendezvous_rc_per_second.max(1));
+	let burst = f64::from(config.rendezvous_rc_burst_count.max(1));
+	let now = Instant::now();
+	let Ok(mut buckets) = self.ratelimiter.lock() else {
+		return 0;
+	};
+	let before = buckets.len();
+	buckets.retain(|_, (last, tokens)| {
+		now.duration_since(*last)
+			.as_secs_f64()
+			.mul_add(rate, *tokens)
+			< burst
+	});
+	buckets.shrink_to_fit();
+
+	before.saturating_sub(buckets.len())
+}
+
 fn check_bucket_at(
 	table: &Ratelimiter,
 	client: IpAddr,

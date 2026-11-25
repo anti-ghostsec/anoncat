@@ -9,12 +9,21 @@
 //! the report goes along: the AI rewrites the note to say what it covers,
 //! from what the report says the item was, and keeps it as narrow as that.
 
-use tuwunel_core::{Err, Result, implement};
+use std::{collections::BTreeMap, time::Duration};
+
+use futures::StreamExt;
+use tuwunel_core::{
+	Err, Result, implement,
+	utils::{stream::TryIgnore, time::now_millis},
+};
 
 use super::{
-	Service, Settings, pseudonymize,
+	Report, Service, Settings, pseudonymize,
 	venice::{self, Part},
 };
+
+/// Key in `anoncat_settings`: when each line of the notes was first seen.
+const NOTE_DATES_KEY: &[u8] = b"moderation_note_dates";
 
 /// Longest the tidied notes may be; a longer answer is taken as a bad one.
 const MAX_CHARS: usize = 4000;
@@ -98,7 +107,7 @@ pub fn undo_tidy(&self) -> Result<String> {
 
 /// What a report was about, in a line, for the note written on it. Names
 /// are swapped out as they are for every AI call.
-fn case_of(report: &super::Report) -> String {
+fn case_of(report: &Report) -> String {
 	let what = match report.kind.as_str() {
 		| "image" => "a picture or video",
 		| "room" => "a room",
@@ -297,4 +306,76 @@ mod tests {
 			assert!(!unsafe_note(line), "should be kept: {line}");
 		}
 	}
+}
+
+/// Deletes reports, open ones included, and lines of the notes older than
+/// `max_age` (`cleanup_moderation_max_age`). Reports quote what people wrote,
+/// and notes what they were said about. A line's age counts from the first
+/// cleanup run that saw it; a line rewritten when the notes are tidied is a
+/// new line. Returns the reports and the note lines deleted.
+#[implement(Service)]
+pub async fn expire_records(&self, max_age: Duration) -> (usize, usize) {
+	let now = now_millis();
+	let cutoff = now.saturating_sub(u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX));
+
+	let old: Vec<u64> = self
+		.reports_map
+		.raw_stream()
+		.ignore_err()
+		.filter_map(async |(_, value)| {
+			let report: Report = serde_json::from_slice(value).ok()?;
+			(report.ts < cutoff).then_some(report.id)
+		})
+		.collect()
+		.await;
+	for id in &old {
+		self.reports_map.remove(&id.to_be_bytes());
+	}
+
+	let mut dates: BTreeMap<String, u64> = self
+		.settings_map
+		.get(NOTE_DATES_KEY)
+		.await
+		.ok()
+		.and_then(|stored| serde_json::from_slice(&stored).ok())
+		.unwrap_or_default();
+
+	let mut removed = 0_usize;
+	self.edit_settings(|s: &mut Settings| {
+		let mut keep = |notes: &str, count: bool| {
+			let kept: Vec<&str> = notes
+				.lines()
+				.filter(|line| {
+					let key = line.trim();
+					if key.is_empty() {
+						return true;
+					}
+					let fresh = *dates.entry(key.to_owned()).or_insert(now) >= cutoff;
+					if !fresh && count {
+						removed = removed.saturating_add(1);
+					}
+					fresh
+				})
+				.collect();
+			kept.join("\n")
+		};
+		let guidance = keep(&s.guidance, true);
+		let previous = keep(&s.guidance_previous, false);
+		let changed = guidance != s.guidance || previous != s.guidance_previous;
+		s.guidance = guidance;
+		s.guidance_previous = previous;
+
+		// Only the lines still there keep a date.
+		dates.retain(|line, _| {
+			s.guidance.lines().any(|l| l.trim() == line)
+				|| s.guidance_previous.lines().any(|l| l.trim() == line)
+		});
+		changed
+	});
+
+	if let Ok(value) = serde_json::to_vec(&dates) {
+		self.settings_map.insert(NOTE_DATES_KEY, value);
+	}
+
+	(old.len(), removed)
 }

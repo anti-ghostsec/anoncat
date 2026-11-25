@@ -125,6 +125,38 @@ pub fn check_device_rate_limit(&self, client: IpAddr) -> Result {
 	check_bucket(&self.device_ratelimiter, client, DEVICE_RC_PER_SECOND, DEVICE_RC_BURST)
 }
 
+/// Forgets the buckets that have refilled: a client is held only while it's
+/// being limited. Returns how many went.
+#[implement(Service)]
+pub fn trim_rate_limits(&self) -> usize {
+	let config = &self.services.config;
+	let now = Instant::now();
+	trim_full(&self.ratelimiter, f64::from(config.oidc_rc_per_second), f64::from(config.oidc_rc_burst_count), now)
+		.saturating_add(trim_full(&self.device_ratelimiter, DEVICE_RC_PER_SECOND, DEVICE_RC_BURST, now))
+}
+
+/// Drops every bucket that is full again by `now`; with no rate or burst,
+/// every bucket.
+fn trim_full(table: &Ratelimiter, rate: f64, burst: f64, now: Instant) -> usize {
+	let Ok(mut buckets) = table.lock() else {
+		return 0;
+	};
+	let before = buckets.len();
+	if rate <= 0.0 || burst <= 0.0 {
+		buckets.clear();
+	} else {
+		buckets.retain(|_, (last, tokens)| {
+			now.duration_since(*last)
+				.as_secs_f64()
+				.mul_add(rate, *tokens)
+				< burst
+		});
+	}
+	buckets.shrink_to_fit();
+
+	before.saturating_sub(buckets.len())
+}
+
 fn check_bucket(table: &Ratelimiter, client: IpAddr, rate: f64, burst: f64) -> Result {
 	check_bucket_at(table, client, rate, burst, Instant::now(), RATELIMIT_MAP_CAP)
 }

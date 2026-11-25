@@ -33,7 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use tuwunel_core::{
 	Err, Result, implement, info,
-	utils::{stream::TryIgnore, time::now_millis},
+	utils::{
+		stream::{ReadyExt, TryIgnore},
+		time::now_millis,
+	},
 	warn,
 };
 use tuwunel_matrix::{Event, PduEvent};
@@ -136,6 +139,62 @@ pub fn record_event(&self, pdu: &PduEvent) {
 			.or_default()
 			.posts
 			.push_back(Instant::now());
+	}
+}
+
+/// Takes a purged event back out of the index: its media links in its room,
+/// and, for a local account's post, one from the account's count. A link
+/// another message in the same room still carries goes too; reading the
+/// events again (the panel's Storage page) records it once more.
+#[implement(super::Service)]
+pub fn forget_event(&self, pdu: &PduEvent) {
+	let content = pdu.content().get();
+	if content.contains("mxc://") {
+		for mxc in mxcs_in(content) {
+			self.mxc_rooms
+				.remove(&mxc_room_key(&mxc, pdu.room_id()));
+		}
+	}
+
+	if is_post(pdu.kind()) && self.services.globals.user_is_local(pdu.sender()) {
+		self.remove_posts(pdu.sender(), 1);
+	}
+}
+
+/// Takes a deleted room out of the index: every link seen in it, and its
+/// local accounts' posts from their counts. Run before its events go.
+#[implement(super::Service)]
+pub async fn forget_room_index(&self, room_id: &RoomId) {
+	let mut posts: HashMap<OwnedUserId, u64> = HashMap::new();
+	let events = self
+		.services
+		.timeline
+		.pdus(None, room_id, None)
+		.ignore_err();
+	futures::pin_mut!(events);
+	while let Some((_, pdu)) = events.next().await {
+		if is_post(pdu.kind()) && self.services.globals.user_is_local(pdu.sender()) {
+			let n = posts.entry(pdu.sender().to_owned()).or_default();
+			*n = n.saturating_add(1);
+		}
+	}
+	for (user, n) in posts {
+		self.remove_posts(&user, n);
+	}
+
+	// Keys are the link, 0xFF, then the room: every one ending in this room.
+	let mut suffix = vec![0xFF];
+	suffix.extend_from_slice(room_id.as_bytes());
+	let keys: Vec<Vec<u8>> = self
+		.mxc_rooms
+		.raw_keys()
+		.ignore_err()
+		.ready_filter(|key| key.ends_with(&suffix))
+		.map(<[u8]>::to_vec)
+		.collect()
+		.await;
+	for key in &keys {
+		self.mxc_rooms.remove(key);
 	}
 }
 
@@ -286,6 +345,23 @@ fn add_posts(&self, user: &UserId, n: u64) {
 		.map_or(0, u64::from_be_bytes);
 	self.sender_posts
 		.insert(user.as_bytes(), old.saturating_add(n).to_be_bytes());
+}
+
+#[implement(super::Service)]
+fn remove_posts(&self, user: &UserId, n: u64) {
+	let _guard = self.posts_lock.lock().expect("locked");
+	let old = self
+		.sender_posts
+		.get_blocking(user.as_bytes())
+		.ok()
+		.and_then(|v| v.as_ref().try_into().ok())
+		.map_or(0, u64::from_be_bytes);
+	match old.saturating_sub(n) {
+		| 0 => self.sender_posts.remove(user.as_bytes()),
+		| left => self
+			.sender_posts
+			.insert(user.as_bytes(), left.to_be_bytes()),
+	}
 }
 
 #[implement(super::Service)]

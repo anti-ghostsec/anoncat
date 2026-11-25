@@ -513,6 +513,10 @@ impl Service {
 			| _ => None,
 		};
 		let file = stripped.as_deref().unwrap_or(file);
+		let renamed = local
+			.then(|| neutral_disposition(content_disposition, content_type))
+			.flatten();
+		let content_disposition = renamed.as_ref().or(content_disposition);
 
 		let walk = sequence(file);
 
@@ -547,6 +551,11 @@ impl Service {
 			let mib = file.len >> 20;
 			warn!("An upload of {mib} MiB was stored with any metadata it has: too big to clean.");
 		}
+
+		let renamed = local
+			.then(|| neutral_disposition(content_disposition, content_type))
+			.flatten();
+		let content_disposition = renamed.as_ref().or(content_disposition);
 
 		let walk = sequence(&file.head);
 		let key = self.db.create_file_metadata(
@@ -1486,4 +1495,19 @@ pub fn encode_key(key: &[u8]) -> String { general_purpose::URL_SAFE_NO_PAD.encod
 
 fn mtime_millis(object: &ObjectMeta) -> u64 {
 	u64::try_from(object.last_modified.timestamp_millis()).unwrap_or(0)
+}
+
+/// A local upload's disposition with a camera's or phone's file name
+/// replaced by a neutral one (see [`strip::neutral_name`]); `None` when the
+/// name can stay.
+fn neutral_disposition(
+	disposition: Option<&ContentDisposition>,
+	content_type: Option<&str>,
+) -> Option<ContentDisposition> {
+	let disposition = disposition?;
+	let name = strip::neutral_name(disposition.filename.as_deref()?, content_type)?;
+
+	let mut renamed = disposition.clone();
+	renamed.filename = Some(name);
+	Some(renamed)
 }

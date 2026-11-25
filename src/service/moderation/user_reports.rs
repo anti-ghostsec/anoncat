@@ -164,7 +164,7 @@ async fn triage(&self, id: u64) -> tuwunel_core::Result {
 				 {{\"verdict\":\"ok|questionable|bad\",\"category\":\"spam|scam|harassment|threat|\
 				 doxxing|csam|illegal|other\",\"reason\":\"<one short sentence>\"}}. Say \"bad\" \
 				 only when it clearly breaks the rules or the law.{guidance}",
-				rules = settings.rules,
+				rules = pseudonymize(&settings.rules),
 				guidance = guidance_block(&settings),
 			);
 			let reasons: Vec<&str> = report

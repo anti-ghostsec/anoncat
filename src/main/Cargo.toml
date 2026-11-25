@@ -89,7 +89,6 @@ default = [
 	"media_thumbnail",
 	"oidc",
 	"release_max_log_level",
-	"sentry_telemetry",
 	"synapse_admin",
 	"systemd",
 	"url_preview",
@@ -203,6 +202,8 @@ release_max_log_level = [
 	"tuwunel-router/release_max_log_level",
 	"tuwunel-service/release_max_log_level",
 ]
+# Not a default: crash reports would go to a third party. The `sentry`
+# option stays off unless this is built in and the config turns it on.
 sentry_telemetry = [
 	"dep:reqwest",
 	"dep:sentry",

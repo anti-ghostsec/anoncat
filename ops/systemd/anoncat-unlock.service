@@ -16,6 +16,8 @@ ExecStart=/usr/bin/python3 -I /usr/local/lib/anoncat/anoncat-unlock-page
 Restart=on-failure
 RestartSec=5
 LimitCORE=0
+# Its log goes to anoncat's own journal, which is kept in RAM only.
+LogNamespace=anoncat
 
 # Loopback only.
 RestrictNetworkInterfaces=lo

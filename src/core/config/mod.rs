@@ -2503,7 +2503,9 @@ pub struct Config {
 	pub web_signup: bool,
 
 	/// Most accounts the sign-up page creates in an hour, counting everyone
-	/// together. 0 means no limit.
+	/// together. It's kept as a sixth of it in any ten minutes (rounded up),
+	/// so someone using it all up shuts others out for minutes, not the rest
+	/// of the hour. 0 means no limit.
 	///
 	/// reloadable: yes
 	/// default: 10
@@ -2512,7 +2514,9 @@ pub struct Config {
 
 	/// Most sign-up captchas handed out in an hour, on the web page and in
 	/// apps together. Counting pictures, not only right answers, means
-	/// asking for new ones over and over gets nowhere. 0 means no limit.
+	/// asking for new ones over and over gets nowhere. Like
+	/// `web_signups_per_hour`, it's kept as a sixth of it in any ten minutes.
+	/// 0 means no limit.
 	///
 	/// reloadable: yes
 	/// default: 300
@@ -2693,6 +2697,20 @@ pub struct Config {
 		deserialize_with = "utils::time::deserialize_duration"
 	)]
 	pub cleanup_empty_room_max_age: Duration,
+
+	/// Delete moderation reports, open ones included, and lines of the AI
+	/// moderation's notes once they are this old. Reports quote what people
+	/// wrote, and notes what they were said about; a report nobody acted on
+	/// in this time is let go rather than kept for good. A note's age counts
+	/// from the first cleanup run that saw it, and a note rewritten when the
+	/// notes are tidied counts as new. "0" keeps them forever.
+	///
+	/// default: "90d"
+	#[serde(
+		default = "default_cleanup_moderation_max_age",
+		deserialize_with = "utils::time::deserialize_duration"
+	)]
+	pub cleanup_moderation_max_age: Duration,
 
 	/// When the disk holding the database is fuller than this percentage,
 	/// delete remote media older than 7 days, then 3, then 1, then all of it,
@@ -3115,13 +3133,23 @@ pub struct Config {
 	pub allow_incoming_read_receipts: bool,
 
 	/// Allow sending read receipts to remote servers.
+	///
+	/// anoncat turns this off by default: read receipts tell other servers when
+	/// people here are active and what they've read.
+	///
 	/// reloadable: yes
-	#[serde(default = "true_fn")]
+	/// default: false
+	#[serde(default)]
 	pub allow_outgoing_read_receipts: bool,
 
 	/// Allow outgoing typing updates to federation.
+	///
+	/// anoncat turns this off by default: typing notices tell other servers when
+	/// people here are active and what they've read.
+	///
 	/// reloadable: yes
-	#[serde(default = "true_fn")]
+	/// default: false
+	#[serde(default)]
 	pub allow_outgoing_typing: bool,
 
 	/// Allow incoming typing updates from federation.
@@ -6329,6 +6357,8 @@ fn default_twin_room_joins_per_run() -> usize { 25 }
 fn default_cleanup_remote_media_max_age() -> Duration { Duration::from_secs(5 * 24 * 60 * 60) }
 
 fn default_cleanup_empty_room_max_age() -> Duration { Duration::from_secs(24 * 60 * 60) }
+
+fn default_cleanup_moderation_max_age() -> Duration { Duration::from_secs(90 * 24 * 60 * 60) }
 
 fn default_media_archive_after() -> Duration { Duration::from_secs(90 * 24 * 60 * 60) }
 

@@ -47,6 +47,30 @@ pub fn check_address_rate_limit(&self, address: &str) -> Result {
 	)
 }
 
+/// Forgets the buckets, by caller and by address, that have refilled: an
+/// address is held only while it's being limited. Returns how many went.
+#[implement(super::Service)]
+pub fn trim_rate_limits(&self) -> usize {
+	let now = Instant::now();
+	trim_full(&self.ip_ratelimiter, now).saturating_add(trim_full(&self.address_ratelimiter, now))
+}
+
+fn trim_full<K: Eq + Hash>(table: &Ratelimiter<K>, now: Instant) -> usize {
+	let Ok(mut buckets) = table.lock() else {
+		return 0;
+	};
+	let before = buckets.len();
+	buckets.retain(|_, (last, tokens)| {
+		now.duration_since(*last)
+			.as_secs_f64()
+			.mul_add(RC_PER_SECOND, *tokens)
+			< RC_BURST
+	});
+	buckets.shrink_to_fit();
+
+	before.saturating_sub(buckets.len())
+}
+
 fn check_bucket<K, Q>(
 	table: &Ratelimiter<K>,
 	key: &Q,

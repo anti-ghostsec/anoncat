@@ -12,11 +12,9 @@ pub(super) async fn plugins_list(&self) -> Result {
 
 	for (name, manifest) in plugins.available()? {
 		let state = if loaded.iter().any(|p| p.name == name) { "loaded" } else { "not loaded" };
-		let approval = plugins.approval(&name).await;
 		match manifest {
 			| Ok(m) => {
-				let approved = m.capabilities().is_empty()
-					|| approval.is_some_and(|a| a.capabilities.covers(&m.capabilities()));
+				let approved = plugins.is_approved(&name, &m).await;
 				let mut caps = Vec::new();
 				if m.check_events {
 					caps.push("check_events".to_owned());

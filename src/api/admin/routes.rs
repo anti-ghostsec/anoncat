@@ -197,7 +197,7 @@ fn register_synapse_admin_federation_routes(router: Router<State>) -> Router<Sta
 
 fn register_synapse_admin_misc_routes(router: Router<State>) -> Router<State> {
 	router
-		.ruma_route(&admin::misc::admin_server_version_route)
+		.route("/_synapse/admin/v1/server_version", get(admin::misc::admin_server_version_route))
 		.ruma_route(&admin::misc::admin_fetch_event_route)
 		.ruma_route(&admin::misc::admin_scheduled_tasks_route)
 		.ruma_route(&admin::misc::admin_send_server_notice_route)

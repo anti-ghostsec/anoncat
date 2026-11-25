@@ -227,6 +227,13 @@ impl Service {
 			.log_err()
 			.ok();
 
+		// While the events are still there to count the posts in it.
+		debug!("Deleting the room from the moderation's media and post index");
+		self.services
+			.moderation
+			.forget_room_index(room_id)
+			.await;
+
 		debug!("Deleting PDUs");
 		self.services
 			.timeline

@@ -781,12 +781,12 @@ static LOGIN_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Sign in · Tuwunel</title>
+		<title>Sign in</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">
 			<h1 id="auth-title">Sign in</h1>
-			<p class="auth-description">Sign in to your Tuwunel account.</p>
+			<p class="auth-description">Sign in to your account.</p>
 			{{error}}
 			<form class="auth-form" method="POST" action="/_tuwunel/oidc/native">
 				{{context_fields}}
@@ -810,7 +810,7 @@ static REGISTER_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Create account · Tuwunel</title>
+		<title>Create account</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">
@@ -840,7 +840,7 @@ static BOUND_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Continue signing in · Tuwunel</title>
+		<title>Continue signing in</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">

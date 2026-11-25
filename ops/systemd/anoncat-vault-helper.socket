@@ -12,9 +12,15 @@ SocketMode=0660
 Accept=yes
 MaxConnections=1
 # No trigger limit: hitting one leaves the socket failed until root restarts
-# it (a few reloads of the unlock page would do). One connection at a time,
-# argon2 and the helper's delay after a wrong passphrase do the throttling.
+# it (a few reloads of the unlock page would do). The poll limit is the rate
+# limit instead: past 10 connections in 10 s, systemd stops accepting until
+# the 10 s are up, and the rest wait in the queue; the socket never fails.
+# The page asks for the vault's state every 2 s, so this only slows a flood.
+# One connection at a time, argon2 and the helper's delay after a wrong
+# passphrase do the rest. PollLimit needs systemd 255 or later.
 TriggerLimitIntervalSec=0
+PollLimitIntervalSec=10s
+PollLimitBurst=10
 
 [Install]
 WantedBy=sockets.target

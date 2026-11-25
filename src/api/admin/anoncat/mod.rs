@@ -27,7 +27,7 @@ pub(crate) use self::{
 };
 
 /// The server admin behind the request's access token.
-async fn require_admin_token(services: &crate::State, headers: &HeaderMap) -> Result<OwnedUserId> {
+pub(crate) async fn require_admin_token(services: &crate::State, headers: &HeaderMap) -> Result<OwnedUserId> {
 	let Some(token) = headers
 		.get(AUTHORIZATION)
 		.and_then(|value| value.to_str().ok())

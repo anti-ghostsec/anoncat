@@ -2103,7 +2103,9 @@
 #web_signup = false
 
 # Most accounts the sign-up page creates in an hour, counting everyone
-# together. 0 means no limit.
+# together. It's kept as a sixth of it in any ten minutes (rounded up),
+# so someone using it all up shuts others out for minutes, not the rest
+# of the hour. 0 means no limit.
 #
 # reloadable: yes
 #
@@ -2111,7 +2113,9 @@
 
 # Most sign-up captchas handed out in an hour, on the web page and in
 # apps together. Counting pictures, not only right answers, means
-# asking for new ones over and over gets nowhere. 0 means no limit.
+# asking for new ones over and over gets nowhere. Like
+# `web_signups_per_hour`, it's kept as a sixth of it in any ten minutes.
+# 0 means no limit.
 #
 # reloadable: yes
 #
@@ -2244,6 +2248,15 @@
 # a room stays. "0" keeps empty rooms.
 #
 #cleanup_empty_room_max_age = "1d"
+
+# Delete moderation reports, open ones included, and lines of the AI
+# moderation's notes once they are this old. Reports quote what people
+# wrote, and notes what they were said about; a report nobody acted on
+# in this time is let go rather than kept for good. A note's age counts
+# from the first cleanup run that saw it, and a note rewritten when the
+# notes are tidied counts as new. "0" keeps them forever.
+#
+#cleanup_moderation_max_age = "90d"
 
 # When the disk holding the database is fuller than this percentage,
 # delete remote media older than 7 days, then 3, then 1, then all of it,
@@ -2631,14 +2644,22 @@
 #allow_incoming_read_receipts = true
 
 # Allow sending read receipts to remote servers.
+#
+# anoncat turns this off by default: read receipts tell other servers when
+# people here are active and what they've read.
+#
 # reloadable: yes
 #
-#allow_outgoing_read_receipts = true
+#allow_outgoing_read_receipts = false
 
 # Allow outgoing typing updates to federation.
+#
+# anoncat turns this off by default: typing notices tell other servers when
+# people here are active and what they've read.
+#
 # reloadable: yes
 #
-#allow_outgoing_typing = true
+#allow_outgoing_typing = false
 
 # Allow incoming typing updates from federation.
 # reloadable: yes

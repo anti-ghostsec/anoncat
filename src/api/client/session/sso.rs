@@ -98,7 +98,7 @@ static CONFIRM_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Continue sign-in · Tuwunel</title>
+		<title>Continue sign-in</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card auth-complete" aria-labelledby="auth-title">

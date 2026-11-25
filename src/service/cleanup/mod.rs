@@ -57,6 +57,10 @@ const FIRST_RUN_DELAY: Duration = Duration::from_secs(5 * 60);
 
 const RAM_WARNING_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// Least time between two compactions after a purge: what a purge deleted
+/// leaves the disk within a day.
+const COMPACT_EVERY: Duration = DAY;
+
 /// Keys in `anoncat_settings`.
 const OVERRIDES_KEY: &str = "cleanup_overrides";
 const HISTORY_KEY: &str = "cleanup_history";
@@ -71,6 +75,10 @@ pub struct Service {
 	running: AtomicBool,
 	history: tokio::sync::Mutex<()>,
 	last_ram_warning: Mutex<Option<Instant>>,
+	/// When the database was last compacted after a purge.
+	last_compaction: Mutex<Option<Instant>>,
+	/// Something was purged since.
+	compaction_due: AtomicBool,
 }
 
 /// Limits set from the panel, each replacing its `cleanup_*` config option.
@@ -155,6 +163,10 @@ pub struct Report {
 	/// Originals removed from this disk because it was filling up; each one
 	/// is still in the archive.
 	pub archive_evicted: usize,
+	/// Moderation reports and lines of the AI's notes past
+	/// `cleanup_moderation_max_age`.
+	pub reports_expired: usize,
+	pub notes_expired: usize,
 }
 
 impl Report {
@@ -167,6 +179,8 @@ impl Report {
 			.saturating_add(self.disk_guard_media)
 			.saturating_add(self.archived_files)
 			.saturating_add(self.archive_evicted)
+			.saturating_add(self.reports_expired)
+			.saturating_add(self.notes_expired)
 			> 0
 	}
 }
@@ -181,6 +195,8 @@ impl crate::Service for Service {
 			running: AtomicBool::new(false),
 			history: tokio::sync::Mutex::new(()),
 			last_ram_warning: Mutex::new(None),
+			last_compaction: Mutex::new(None),
+			compaction_due: AtomicBool::new(false),
 		}))
 	}
 
@@ -361,6 +377,7 @@ async fn run_once(&self) -> Result<Report> {
 	let mut report = Report::default();
 
 	self.guard_ram(&limits).await;
+	self.trim_rate_limits();
 
 	if !limits.remote_media_max_age().is_zero() {
 		report.remote_media = self
@@ -416,6 +433,22 @@ async fn run_once(&self) -> Result<Report> {
 	report.archived_files = moved.files;
 	report.archived_mib = moved.bytes / MIB;
 	report.archive_evicted = moved.evicted;
+
+	let moderation_max_age = self.services.config.cleanup_moderation_max_age;
+	if !moderation_max_age.is_zero() {
+		(report.reports_expired, report.notes_expired) = self
+			.services
+			.moderation
+			.expire_records(moderation_max_age)
+			.await;
+	}
+
+	// What was deleted stays in the database's files until they're
+	// rewritten; that can take a long time on a quiet server.
+	if report.events_purged > 0 || report.empty_rooms > 0 || report.reports_expired > 0 {
+		self.compaction_due.store(true, Ordering::Release);
+	}
+	self.compact_after_purge().await;
 
 	(report.disk_guard_media, report.disk_percent) = self.guard_disk(&limits).await?;
 
@@ -535,6 +568,7 @@ async fn purge_history_older_than(&self, max_age: Duration, media_max_age: Durat
 
 	let admin_room = self.services.admin.get_admin_room().await.ok();
 	let (mut events, mut purged_rooms) = (0_usize, 0_usize);
+	let mut unreadable = 0_usize;
 	for room_id in rooms {
 		if !self.services.server.is_running() {
 			break;
@@ -556,7 +590,14 @@ async fn purge_history_older_than(&self, max_age: Duration, media_max_age: Durat
 		let (mut boundary, mut media_boundary) = (None, None);
 		let mut media_done = !split;
 		let future = now_millis().saturating_add(FUTURE_SLACK_MS);
-		while let Some(Ok((count, pdu))) = timeline.next().await {
+		// An event that can't be read is passed over, not taken as the end
+		// of the room: one bad event would otherwise keep everything after it
+		// forever.
+		while let Some(next) = timeline.next().await {
+			let Ok((count, pdu)) = next else {
+				unreadable = unreadable.saturating_add(1);
+				continue;
+			};
 			boundary = Some(count);
 			if !media_done {
 				media_boundary = Some(count);
@@ -589,7 +630,79 @@ async fn purge_history_older_than(&self, max_age: Duration, media_max_age: Durat
 		}
 	}
 
+	if unreadable > 0 {
+		warn!(unreadable, "Cleanup passed over events it couldn't read");
+	}
+
 	(events, purged_rooms)
+}
+
+/// Maps a purge or a room deletion deletes from, compacted after one so what
+/// was deleted leaves the disk.
+const PURGED_MAPS: [&str; 12] = [
+	"pduid_pdu",
+	"eventid_pduid",
+	"eventid_outlierpdu",
+	"roomid_tscount_pducount",
+	"tokenids",
+	"tofrom_relation",
+	"relatesto_typed",
+	"referencedevents",
+	"eventid_originalpdu",
+	"anoncat_mxc_rooms",
+	"anoncat_sender_posts",
+	"anoncat_reports",
+];
+
+/// Compacts the maps a purge deleted from, one after another, off the async
+/// threads, at most once every [`COMPACT_EVERY`]: compaction rewrites the
+/// files, which is heavy on a big database. A failure is logged, and the
+/// cleanup goes on.
+#[implement(Service)]
+async fn compact_after_purge(&self) {
+	{
+		let mut last = self.last_compaction.lock().expect("locked");
+		if !self.compaction_due.load(Ordering::Acquire)
+			|| last.is_some_and(|last| last.elapsed() < COMPACT_EVERY)
+		{
+			return;
+		}
+		*last = Some(Instant::now());
+		self.compaction_due.store(false, Ordering::Release);
+	}
+
+	let db = self.services.db.clone();
+	let compacted = tokio::task::spawn_blocking(move || {
+		PURGED_MAPS
+			.iter()
+			.filter(|name| {
+				db.get(name)
+					.and_then(|map| map.compact_blocking(tuwunel_database::compact::Options::default()))
+					.inspect_err(|e| warn!(map = name, "Couldn't compact after a purge: {e}"))
+					.is_ok()
+			})
+			.count()
+	})
+	.await
+	.unwrap_or(0);
+
+	debug_info!(compacted, "Compacted the database after a purge");
+}
+
+/// Forgets the rate-limit buckets of clients that have been quiet long
+/// enough to be full again: an address is held only while it's limited.
+#[implement(Service)]
+fn trim_rate_limits(&self) {
+	let services = &self.services;
+	let trimmed = services
+		.oauth
+		.trim_rate_limits()
+		.saturating_add(services.rendezvous.trim_rate_limits())
+		.saturating_add(services.threepid.trim_rate_limits());
+
+	if trimmed > 0 {
+		debug_info!(trimmed, "Forgot idle rate-limit buckets");
+	}
 }
 
 /// Purges a room before `until`, keeping messages with media if asked.
@@ -717,6 +830,8 @@ fn summarize(report: &Report) -> String {
 	add(report.disk_guard_media, "remote media files deleted because the disk was full");
 	add(report.empty_rooms, "empty rooms deleted");
 	add(report.archive_evicted, "originals removed from this disk (kept in the archive)");
+	add(report.reports_expired, "old moderation reports deleted");
+	add(report.notes_expired, "old lines of the AI's notes deleted");
 
 	if report.archived_files > 0 {
 		write!(out, " {} old uploads ({} MiB) copied to the archive;", report.archived_files, report.archived_mib)

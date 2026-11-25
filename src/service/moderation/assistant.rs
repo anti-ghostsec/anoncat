@@ -17,7 +17,7 @@ use std::{
 
 use futures::StreamExt;
 use regex::Regex;
-use ruma::UserId;
+use ruma::{EventId, OwnedUserId, RoomAliasId, RoomId, UserId, events::room::join_rules::JoinRule};
 use serde::Serialize;
 use tuwunel_core::{
 	Err, Result, implement,
@@ -41,6 +41,8 @@ const AUTO_PER_ROUND: usize = 3;
 const AUTO_TIME: Duration = Duration::from_secs(110);
 /// Characters of a command's output it reads.
 const OUTPUT_CHARS: usize = 6000;
+/// People whose display names are looked up for the masking, per request.
+const NAMES_LOOKED_UP: usize = 200;
 
 /// Commands that only read, which the assistant runs without asking. None
 /// of them changes anything or prints a secret. Several take a room as an
@@ -108,36 +110,75 @@ pub(super) struct Masks {
 	from: HashMap<String, String>,
 }
 
-impl Masks {
-	/// Placeholders for IDs, and IP addresses blanked: command output can
-	/// hold a device's last address.
-	fn mask(&mut self, text: &str) -> String {
-		let text = crate::logs::scrub_ips(text);
-		IDS.replace_all(&text, |c: &regex::Captures<'_>| {
-			let id = &c[0];
-			if let Some(mask) = self.to.get(id) {
-				return mask.clone();
-			}
+/// Host names written bare: `example.org`, `media.example.org:8448`.
+static HOSTS: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24})\b(?::[0-9]{1,5})?")
+		.expect("valid regex")
+});
 
-			let kind = match id.as_bytes()[0] {
-				| b'@' => "@user",
-				| b'!' => "!room",
-				| b'#' => "#alias",
-				| b'$' => "$event",
-				| b'm' => "mxc://media",
-				| _ => "+group",
-			};
-			let mask = format!("{kind}-{}", self.to.len().saturating_add(1));
-			self.to.insert(id.to_owned(), mask.clone());
-			self.from.insert(mask.clone(), id.to_owned());
-			mask
-		})
-		.into_owned()
+/// Endings that make a name a file, not a host: `photo.png` stays as it is.
+/// A few are real top-level domains too (`.zip`, `.mov`, `.sh`, `.md`, `.rs`,
+/// `.py`); a host under one of them isn't masked.
+const FILE_ENDINGS: &[&str] = &[
+	"png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "bmp", "svg", "ico", "tif",
+	"tiff", "mp4", "mov", "webm", "mkv", "avi", "m4v", "mp3", "ogg", "oga", "opus", "wav",
+	"flac", "m4a", "txt", "md", "pdf", "zip", "gz", "tgz", "xz", "zst", "bz2", "rar", "tar",
+	"enc", "bin", "dat", "part", "chunk", "json", "toml", "yaml", "yml", "xml", "html", "htm",
+	"css", "js", "mjs", "ts", "rs", "py", "sh", "log", "conf", "cfg", "ini", "db", "sql",
+	"wasm", "exe", "apk", "dmg", "iso", "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+	"odt", "invalid",
+];
+
+impl Masks {
+	/// Placeholders for IDs, Matrix links to them and host names; each
+	/// display name in `names` (the name, then whose it is) becomes that
+	/// person's placeholder. IP addresses are blanked: command output can
+	/// hold a device's last address.
+	fn mask(&mut self, text: &str, names: &[(String, String)]) -> String {
+		let text = crate::logs::scrub_ips(text);
+		let text = super::decode_links(&text);
+		// A name becomes its owner's ID first, and then that ID's placeholder.
+		let text = super::hide_names(&text, names);
+		let text = IDS
+			.replace_all(&text, |c: &regex::Captures<'_>| {
+				let id = &c[0];
+				let kind = match id.as_bytes()[0] {
+					| b'@' => "@user",
+					| b'!' => "!room",
+					| b'#' => "#alias",
+					| b'$' => "$event",
+					| b'm' => "mxc://media",
+					| _ => "+group",
+				};
+				self.placeholder(id, kind, "")
+			})
+			.into_owned();
+
+		HOSTS
+			.replace_all(&text, |c: &regex::Captures<'_>| {
+				if FILE_ENDINGS.contains(&c[1].to_ascii_lowercase().as_str()) {
+					return c[0].to_owned();
+				}
+				self.placeholder(&c[0].to_ascii_lowercase(), "host", ".invalid")
+			})
+			.into_owned()
+	}
+
+	fn placeholder(&mut self, id: &str, kind: &str, suffix: &str) -> String {
+		if let Some(mask) = self.to.get(id) {
+			return mask.clone();
+		}
+
+		let mask = format!("{kind}-{}{suffix}", self.to.len().saturating_add(1));
+		self.to.insert(id.to_owned(), mask.clone());
+		self.from.insert(mask.clone(), id.to_owned());
+		mask
 	}
 
 	fn unmask(&self, text: &str) -> String {
 		static MASKS: LazyLock<Regex> = LazyLock::new(|| {
-			Regex::new(r"[@!#$+](?:user|room|alias|event|group)-[0-9]+\b").expect("valid regex")
+			Regex::new(r"[@!#$+](?:user|room|alias|event|group)-[0-9]+\b|\bhost-[0-9]+\.invalid\b")
+				.expect("valid regex")
 		});
 		// Media is written as mxc://media-7, but models drop the scheme, add
 		// a second one, or use the old +media-7: any of them is that file.
@@ -193,13 +234,15 @@ pub async fn assistant(&self, history: &[Turn], admin: &UserId) -> Result<Vec<Sa
 		 use the room ID instead. Commands that show what people wrote (the content list \
 		 below) also wait for the admin: their output would be sent to you, so the admin \
 		 chooses each time. Propose one only when it's needed, and say which room it reads. \
+		 Nothing from a direct chat, a private room or an encrypted room is sent to you: a \
+		 command naming one doesn't run by itself, and its output isn't shared. \
 		 A reply that mixes read-only commands with others runs none of them. Every other command waits for the admin to \
 		 click Run. Don't use tool or function calls of any kind, DSML included: a command block is the \
 		 only way a command runs. Never claim something changed unless a command's output says so. Use \
 		 only commands from the list below. Say plainly when a command deletes data or can't \
 		 be undone.\n\nPeople, rooms and events appear as placeholders like @user-3, \
-		 !room-1, #alias-2, and files as mxc://media-4. Use them exactly as written, as \
-		 complete IDs; they're turned back into the real ones before anything runs.\n\nWho \
+		 !room-1, #alias-2, files as mxc://media-4, and servers and other host names as \
+		 host-5.invalid. Use them exactly as written, as complete IDs; they're turned back into the real ones before anything runs.\n\nWho \
 		 sent something is known only from a report's sender or an event's sender in command \
 		 output that shows that very event. Never work it out from timing, from which server \
 		 a file is on, or from who spoke last: name nobody, and say it can't be told. In an \
@@ -219,7 +262,7 @@ pub async fn assistant(&self, history: &[Turn], admin: &UserId) -> Result<Vec<Sa
 	);
 
 	let started = Instant::now();
-	let mut history = history.to_vec();
+	let mut history = self.withhold_private(history).await;
 	let mut said = Vec::new();
 	for round in 0..=AUTO_ROUNDS {
 		let reply = self.ask(&key, &model, &system, &history).await?;
@@ -245,7 +288,11 @@ pub async fn assistant(&self, history: &[Turn], admin: &UserId) -> Result<Vec<Sa
 		}
 
 		for command in proposed.into_iter().take(AUTO_PER_ROUND) {
-			let output = self.run_read_only(&command, admin).await;
+			let output = if self.names_private_room(&command).await {
+				NOT_RUN_PRIVATE.to_owned()
+			} else {
+				self.run_read_only(&command, admin).await
+			};
 			let content =
 				format!("The server ran `{command}` for you. Output:\n```\n{output}\n```");
 			history.push(Turn { role: "user".into(), content: content.clone() });
@@ -267,12 +314,13 @@ pub async fn assistant(&self, history: &[Turn], admin: &UserId) -> Result<Vec<Sa
 async fn ask(&self, key: &str, model: &str, system: &str, history: &[Turn]) -> Result<String> {
 	// One table for the whole request: a placeholder in the system prompt
 	// and the same one in the reply always name the same thing.
+	let names = self.names_for(system, history).await;
 	let (system, turns) = {
 		let mut masks = self.masks.lock().expect("locked");
 		if masks.to.len() > MASKS_MAX {
 			*masks = Masks::default();
 		}
-		let system = masks.mask(system);
+		let system = masks.mask(system, &names);
 		let mut budget = HISTORY_CHARS;
 		let mut turns: Vec<Turn> = history
 			.iter()
@@ -283,7 +331,7 @@ async fn ask(&self, key: &str, model: &str, system: &str, history: &[Turn]) -> R
 				budget = budget.saturating_sub(len);
 				fits
 			})
-			.map(|t| Turn { role: t.role.clone(), content: masks.mask(&t.content) })
+			.map(|t| Turn { role: t.role.clone(), content: masks.mask(&t.content, &names) })
 			.collect();
 		turns.reverse();
 		(system, turns)
@@ -422,6 +470,136 @@ fn from_dsml(reply: &str) -> (String, bool) {
 		| Some(rest) => (text[..rest.start()].trim().to_owned(), true),
 		| None => (text.trim().to_owned(), false),
 	}
+}
+
+/// Shown to the AI in place of a command's output when the command names a
+/// private chat or an encrypted room.
+const NOT_RUN_PRIVATE: &str = "Not run: it names a direct chat, a private room or an \
+	 encrypted room, and what's in those isn't sent to the AI service. The admin can run it \
+	 and read the output themselves.";
+
+/// What a turn says in place of the output of a command the admin ran on a
+/// private chat or an encrypted room.
+const WITHHELD_PRIVATE: &str = "(The admin ran a command on a direct chat, a private room or an \
+	 encrypted room. Its output stays on the server: what's in those isn't sent to the AI \
+	 service.)";
+
+/// The chat with the output of every command the admin ran on a private
+/// chat or an encrypted room left out: the panel adds the output of a
+/// command that was run as "I ran `<command>`. Output: ...".
+#[implement(Service)]
+async fn withhold_private(&self, history: &[Turn]) -> Vec<Turn> {
+	static RAN: LazyLock<Regex> =
+		LazyLock::new(|| Regex::new(r"(?s)^I ran `(.*?)`\. Output:").expect("valid regex"));
+
+	let mut out = Vec::with_capacity(history.len());
+	for turn in history {
+		let private = match RAN.captures(&turn.content) {
+			| Some(ran) if turn.role == "user" => self.names_private_room(&ran[1]).await,
+			| _ => false,
+		};
+		out.push(if private {
+			Turn { role: turn.role.clone(), content: WITHHELD_PRIVATE.into() }
+		} else {
+			turn.clone()
+		});
+	}
+
+	out
+}
+
+/// Whether a command names a room whose content must not reach the AI
+/// service (see [`Self::private_room`]): by its ID, by this server's alias for it,
+/// or by an event in it.
+#[implement(Service)]
+async fn names_private_room(&self, command: &str) -> bool {
+	let services = &self.services;
+	let own = services.globals.server_name();
+	for word in command.split_whitespace() {
+		let word = word.trim_matches(['"', '\'', '`', ',', ';', '(', ')', '<', '>']);
+		let room = match word.as_bytes().first() {
+			| Some(b'!') => RoomId::parse(word).ok(),
+			| Some(b'#') => match RoomAliasId::parse(word) {
+				| Ok(alias) if alias.server_name() == own =>
+					services.alias.resolve_local_alias(&alias).await.ok(),
+				| _ => None,
+			},
+			| Some(b'$') => match EventId::parse(word) {
+				| Ok(event) => services
+					.timeline
+					.get_pdu(&event)
+					.await
+					.ok()
+					.map(|pdu| pdu.room_id),
+				| Err(_) => None,
+			},
+			| _ => None,
+		};
+
+		if let Some(room) = room
+			&& self.private_room(&room).await
+		{
+			return true;
+		}
+	}
+
+	false
+}
+
+/// Whether what's said in a room stays away from the AI service: an
+/// encrypted room, or one not open to anyone (a direct chat, a private
+/// group) that the moderation settings don't list.
+#[implement(Service)]
+pub(super) async fn private_room(&self, room_id: &RoomId) -> bool {
+	let state = &self.services.state_accessor;
+	if state.is_encrypted_room(room_id).await {
+		return true;
+	}
+
+	!(self.settings().extra_rooms.iter().any(|r| r == room_id)
+		|| matches!(state.get_join_rules(room_id).await, JoinRule::Public)
+		|| self.services.directory.is_public_room(room_id).await)
+}
+
+/// The display names of the people named in the system prompt and the chat,
+/// each with whose it is, for the masking. A name that is also a word of the
+/// instructions or the command list ("admin", "rooms") is left alone: masking
+/// it would garble them.
+#[implement(Service)]
+async fn names_for(&self, system: &str, history: &[Turn]) -> Vec<(String, String)> {
+	let mut users: Vec<OwnedUserId> = Vec::new();
+	let texts = std::iter::once(system).chain(history.iter().map(|t| t.content.as_str()));
+	for text in texts {
+		let text = super::decode_links(text);
+		for id in IDS.find_iter(&text) {
+			if users.len() >= NAMES_LOOKED_UP {
+				break;
+			}
+			if let Ok(user) = UserId::parse(id.as_str())
+				&& !users.contains(&user)
+			{
+				users.push(user);
+			}
+		}
+	}
+
+	let lower = system.to_lowercase();
+	let in_instructions = |name: &str| {
+		let name = name.trim().to_lowercase();
+		lower.match_indices(&name).any(|(at, _)| {
+			let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+			!word(lower[..at].chars().next_back())
+				&& !word(lower[at.saturating_add(name.len())..].chars().next())
+		})
+	};
+
+	let users: Vec<&UserId> = users.iter().map(|u| &**u).collect();
+	self.display_names(&users)
+		.await
+		.into_iter()
+		.filter(|(name, _)| !in_instructions(name))
+		.map(|(name, user)| (name, user.to_string()))
+		.collect()
 }
 
 #[implement(Service)]
@@ -707,7 +885,7 @@ mod tests {
 	#[test]
 	fn placeholders_turn_back_into_ids() {
 		let mut masks = Masks::default();
-		let sent = masks.mask("deactivate @bob:anoncat.gleeze.com, he spams !abc:x.org and @bob:anoncat.gleeze.com from 203.0.113.175");
+		let sent = masks.mask("deactivate @bob:anoncat.gleeze.com, he spams !abc:x.org and @bob:anoncat.gleeze.com from 203.0.113.175", &[]);
 		assert_eq!(sent, "deactivate @user-1, he spams !room-2 and @user-1 from [ip]");
 		assert_eq!(
 			masks.unmask("```command\nusers deactivate @user-1\n``` and @user-99"),
@@ -716,9 +894,31 @@ mod tests {
 	}
 
 	#[test]
+	fn links_hosts_and_names_are_masked_too() {
+		let mut masks = Masks::default();
+		let names = [("Bobby Tables".to_owned(), "@bob:example.org".to_owned())];
+		let sent = masks.mask(
+			"Bobby Tables said https://matrix.to/#/%40bob%3Aexample.org and matrix:r/lobby:example.org; \
+			 block evil.example.net:8448, not photo.png",
+			&names,
+		);
+		assert_eq!(
+			sent,
+			"@user-1 said @user-1 and #alias-2; block host-3.invalid, not photo.png"
+		);
+		assert_eq!(
+			masks.unmask("federation block host-3.invalid"),
+			"federation block evil.example.net:8448"
+		);
+		// A name inside a word is left.
+		let names = [("Bob".to_owned(), "@bob:example.org".to_owned())];
+		assert_eq!(masks.mask("Bobcat and Bob", &names), "Bobcat and @user-1");
+	}
+
+	#[test]
 	fn media_placeholders_turn_back_however_written() {
 		let mut masks = Masks::default();
-		assert_eq!(masks.mask("who sent mxc://xmr.example/AbC_d-9"), "who sent mxc://media-1");
+		assert_eq!(masks.mask("who sent mxc://xmr.example/AbC_d-9", &[]), "who sent mxc://media-1");
 		for written in ["mxc://media-1", "media-1", "+media-1", "mxc://mxc://media-1", "mxc://+media-1"] {
 			assert_eq!(
 				masks.unmask(&format!("media get-file-info {written}")),

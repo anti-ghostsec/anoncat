@@ -68,15 +68,19 @@ pub struct Model {
 /// Makers whose models the service only passes requests on to.
 const PASSED_ON: [&str; 6] = ["claude", "gpt", "openai", "gemini", "grok", "anthropic"];
 
+/// Whether a model id names one of the makers Venice only passes requests on
+/// to.
+pub(super) fn passed_on(id: &str) -> bool {
+	let id = id.to_ascii_lowercase();
+	PASSED_ON.iter().any(|maker| id.contains(maker))
+}
+
 /// Whether a model runs on the service itself: by the privacy it states, or,
 /// where it states none, by not being one of the passed-on makers' models.
 fn is_private(id: &str, spec: &Value) -> bool {
 	match spec["privacy"].as_str() {
 		| Some(privacy) => privacy.eq_ignore_ascii_case("private"),
-		| None => {
-			let id = id.to_ascii_lowercase();
-			!PASSED_ON.iter().any(|maker| id.contains(maker))
-		},
+		| None => !passed_on(id),
 	}
 }
 

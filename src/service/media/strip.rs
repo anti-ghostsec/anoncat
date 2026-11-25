@@ -2,10 +2,17 @@
 //! camera make and serial, timestamps), XMP, IPTC and comments.
 //!
 //! Only the metadata blocks are dropped; the picture's own data is copied as
-//! it is, so nothing is re-encoded and quality is unchanged. The colour
-//! profile and a JPEG's orientation are kept. Anything that doesn't
-//! parse cleanly as JPEG, PNG or WebP (an encrypted upload, a truncated
-//! file, another format) comes back untouched.
+//! it is, so nothing is re-encoded and quality is unchanged. A JPEG's colour
+//! profile and orientation are kept; a PNG's profile goes (see `png`).
+//! Anything that doesn't parse cleanly as JPEG, PNG or WebP (an encrypted
+//! upload, a truncated file, another format) comes back untouched.
+//!
+//! A camera's or phone's file name (`PXL_20231105_123456789.jpg`) says when
+//! the picture was taken; [`neutral_name`] gives one that doesn't.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The file without its metadata, or `None` when there was none to remove
 /// or the file isn't a well-formed JPEG, PNG or WebP.
@@ -155,8 +162,10 @@ fn orientation_only(orientation: u16) -> Vec<u8> {
 }
 
 /// PNG: drops eXIf and the text chunks (tEXt, zTXt, iTXt), which hold EXIF,
-/// XMP, comments and the software that made it. Every chunk is checked to be
-/// complete before anything is dropped.
+/// XMP, comments and the software that made it; tIME, when it was last
+/// edited; caBX, a C2PA record of the device and edits; and iCCP, a colour
+/// profile that can name the camera or phone (colours then show as plain
+/// sRGB). Every chunk is checked to be complete before anything is dropped.
 fn png(file: &[u8]) -> Option<Vec<u8>> {
 	let mut out = Vec::with_capacity(file.len());
 	out.extend_from_slice(&file[..8]);
@@ -171,7 +180,7 @@ fn png(file: &[u8]) -> Option<Vec<u8>> {
 		let end = pos.checked_add(12)?.checked_add(len)?;
 		let chunk = file.get(pos..end)?;
 
-		if matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt") {
+		if matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" | b"caBX" | b"iCCP") {
 			dropped = true;
 		} else {
 			out.extend_from_slice(chunk);
@@ -234,9 +243,51 @@ fn webp(file: &[u8]) -> Option<Vec<u8>> {
 	Some(out)
 }
 
+/// Camera, phone and app file names: `PXL_20231105_123456789.jpg`,
+/// `IMG_4021.HEIC`, `Screenshot_2023-11-05-12-34-56.png`, `WhatsApp Image
+/// 2023-11-05 at 12.34.56.jpeg`, or any name with a date and time in it.
+static CAMERA_NAME: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r"(?ix)
+		^(pxl|img|vid|mvimg|pano|burst|dscn?|dscf|dji|gopr|g[hx]\d\d|mvi|sam|kimg|lrm|pict?
+		  |screenshot|screen[\s_-]?(recording|shot)|signal|whatsapp[\s_-](image|video|audio)
+		  |photo|video|received|snapchat|fb_img)[\s_-]?.*\d{3,}
+		|(19|20)\d\d[-_.]?[01]\d[-_.]?[0-3]\d[\s_T-]*[0-2]\d[-_.:]?[0-5]\d",
+	)
+	.expect("valid regex")
+});
+
+/// A neutral name for a file whose name came from a camera, phone or app,
+/// which can tell when it was taken and with what: `image.jpg`, `video.mp4`,
+/// keeping its extension. `None` keeps the name as it is.
+#[must_use]
+pub fn neutral_name(name: &str, content_type: Option<&str>) -> Option<String> {
+	let (stem, ext) = match name.rsplit_once('.') {
+		| Some((stem, ext))
+			if !stem.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+			(stem, Some(ext.to_ascii_lowercase())),
+		| _ => (name, None),
+	};
+	if !CAMERA_NAME.is_match(stem.trim()) {
+		return None;
+	}
+
+	let kind = match content_type.and_then(|t| t.split('/').next()) {
+		| Some("image") => "image",
+		| Some("video") => "video",
+		| Some("audio") => "audio",
+		| _ => "file",
+	};
+
+	Some(match ext {
+		| Some(ext) => format!("{kind}.{ext}"),
+		| None => kind.to_owned(),
+	})
+}
+
 #[cfg(test)]
 mod tests {
-	use super::strip_metadata;
+	use super::{neutral_name, strip_metadata};
 
 	fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
 		let len = u16::try_from(payload.len() + 2).unwrap();
@@ -319,6 +370,24 @@ mod tests {
 	}
 
 	#[test]
+	fn camera_names_become_neutral() {
+		let n = |name, kind| neutral_name(name, Some(kind));
+		assert_eq!(n("PXL_20231105_123456789.jpg", "image/jpeg").as_deref(), Some("image.jpg"));
+		assert_eq!(n("IMG_4021.HEIC", "image/heic").as_deref(), Some("image.heic"));
+		assert_eq!(n("VID_20231105_123456.mp4", "video/mp4").as_deref(), Some("video.mp4"));
+		assert_eq!(
+			n("WhatsApp Image 2023-11-05 at 12.34.56.jpeg", "image/jpeg").as_deref(),
+			Some("image.jpeg")
+		);
+		assert_eq!(n("Screenshot_2023-11-05-12-34-56.png", "image/png").as_deref(), Some("image.png"));
+		assert_eq!(n("holiday 2023-11-05 1234.jpg", "image/jpeg").as_deref(), Some("image.jpg"));
+		assert_eq!(n("report.pdf", "application/pdf"), None);
+		assert_eq!(n("cat.png", "image/png"), None);
+		assert_eq!(n("chunk_0.enc", "application/octet-stream"), None);
+		assert_eq!(n("image", "image/png"), None);
+	}
+
+	#[test]
 	fn png_loses_exif_and_text() {
 		let sig = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 		let ihdr = png_chunk(b"IHDR", &[0; 13]);
@@ -328,6 +397,9 @@ mod tests {
 		file.extend(&ihdr);
 		file.extend(png_chunk(b"eXIf", b"MM\0*GPS"));
 		file.extend(png_chunk(b"tEXt", b"Author\0me"));
+		file.extend(png_chunk(b"iCCP", b"Pixel 8 Pro\0\0data"));
+		file.extend(png_chunk(b"tIME", &[7, 234, 11, 5, 12, 0, 0]));
+		file.extend(png_chunk(b"caBX", b"c2pa manifest"));
 		file.extend(&idat);
 		file.extend(&iend);
 

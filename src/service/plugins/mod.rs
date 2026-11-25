@@ -17,8 +17,13 @@
 //!
 //! The capabilities a manifest declares must be approved by an admin (the
 //! panel's Plugins page, or `!admin plugins approve`) before the plugin
-//! loads. An approval covers those capabilities, not the code: replacing the
-//! `.wasm` keeps it, while a manifest asking for more needs a new one.
+//! loads. An approval covers those capabilities and the plugin's files as
+//! they were approved, by a SHA-256 of the `.wasm` and the manifest: a
+//! changed file needs a new approval before the plugin loads again.
+//!
+//! Events from direct chats (rooms not open to anyone, with two people or
+//! fewer) and from encrypted rooms never reach `on-event`, whatever the
+//! manifest subscribes to.
 
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -31,7 +36,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use ruma::{OwnedRoomId, RoomId, events::room::message::RoomMessageEventContent};
+use ruma::{
+	OwnedRoomId, RoomId,
+	events::room::{join_rules::JoinRule, message::RoomMessageEventContent},
+};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc, time::timeout};
 use tuwunel_core::{
@@ -200,6 +208,10 @@ pub struct Approval {
 	pub capabilities: Capabilities,
 	pub by: String,
 	pub ts: u64,
+	/// SHA-256 of the `.wasm` and the manifest when approved, hex. Empty in
+	/// approvals from before files were bound, which then cover nothing.
+	#[serde(default)]
+	pub files_sha256: String,
 }
 
 /// Something that went wrong with a plugin, for the panel.
@@ -400,7 +412,50 @@ pub async fn approval(&self, name: &str) -> Option<Approval> {
 	serde_json::from_slice(&stored).ok()
 }
 
-/// Approves the capabilities the plugin's manifest declares right now.
+/// Whether the stored approval covers what the manifest asks for now, and the
+/// plugin's files are the ones approved. A plugin that asks for nothing needs
+/// no approval.
+#[implement(Service)]
+pub async fn is_approved(&self, name: &str, manifest: &Manifest) -> bool {
+	let wanted = manifest.capabilities();
+	if wanted.is_empty() {
+		return true;
+	}
+
+	let Some(approval) = self.approval(name).await else {
+		return false;
+	};
+
+	approval.capabilities.covers(&wanted)
+		&& self
+			.files_sha256(name)
+			.is_ok_and(|hash| !approval.files_sha256.is_empty() && hash == approval.files_sha256)
+}
+
+/// SHA-256 of a plugin's `.wasm` and then its manifest, hex.
+#[implement(Service)]
+fn files_sha256(&self, name: &str) -> Result<String> {
+	use sha2::{Digest, Sha256};
+
+	let mut hasher = Sha256::new();
+	for ext in ["wasm", "toml"] {
+		let path = self.dir().join(format!("{name}.{ext}"));
+		let bytes = std::fs::read(&path).map_err(|e| err!("Can't read {}: {e}", path.display()))?;
+		// Each file's length first, so the two can't be shifted into each
+		// other.
+		hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+		hasher.update(&bytes);
+	}
+
+	Ok(hasher
+		.finalize()
+		.iter()
+		.map(|b| format!("{b:02x}"))
+		.collect())
+}
+
+/// Approves the capabilities the plugin's manifest declares right now, for
+/// the plugin's files as they are now.
 #[implement(Service)]
 pub fn approve(&self, name: &str, by: &str) -> Result<Approval> {
 	check_name(name)?;
@@ -408,6 +463,7 @@ pub fn approve(&self, name: &str, by: &str) -> Result<Approval> {
 		capabilities: self.manifest(name)?.capabilities(),
 		by: by.to_owned(),
 		ts: now_millis(),
+		files_sha256: self.files_sha256(name)?,
 	};
 
 	let key = format!("{APPROVAL_PREFIX}{name}");
@@ -489,15 +545,11 @@ pub async fn load(self: &Arc<Self>, name: &str) -> Result {
 async fn load_approved(self: &Arc<Self>, name: &str) -> Result {
 	let manifest = self.manifest(name)?;
 	let wanted = manifest.capabilities();
-	if !wanted.is_empty()
-		&& !self
-			.approval(name)
-			.await
-			.is_some_and(|approval| approval.capabilities.covers(&wanted))
-	{
+	if !self.is_approved(name, &manifest).await {
 		return Err!(Request(Forbidden(
-			"Plugin {name} asks for capabilities no admin has approved yet ({}). Approve them on \
-			 the panel's Plugins page or with `plugins approve {name}`.",
+			"Plugin {name} asks for capabilities no admin has approved for its files as they are \
+			 now ({}): it's new, asks for more, or its .wasm or manifest changed since. Approve \
+			 them on the panel's Plugins page or with `plugins approve {name}`.",
 			wanted.describe()
 		)));
 	}
@@ -708,8 +760,35 @@ fn subscribed(manifest: &Manifest, kind: &str) -> bool {
 	manifest.events.iter().any(|k| k == "*" || k == kind)
 }
 
+/// Whether a room's events stay away from plugins: an encrypted room, or a
+/// direct chat (not open to anyone, two people or fewer, invited ones
+/// counted).
+#[implement(Service)]
+async fn private_chat(&self, room_id: &RoomId) -> bool {
+	let services = &self.services;
+	if services.state_accessor.is_encrypted_room(room_id).await {
+		return true;
+	}
+
+	if matches!(services.state_accessor.get_join_rules(room_id).await, JoinRule::Public)
+		|| services.directory.is_public_room(room_id).await
+	{
+		return false;
+	}
+
+	let joined = services.state_cache.room_joined_count(room_id).await.unwrap_or(0);
+	let invited = services.state_cache.room_invited_count(room_id).await.unwrap_or(0);
+	joined.saturating_add(invited) <= 2
+}
+
 #[implement(Service)]
 async fn deliver(&self, event: Arc<PluginEvent>) {
+	if let Ok(room_id) = RoomId::parse(&event.room_id)
+		&& self.private_chat(&room_id).await
+	{
+		return;
+	}
+
 	let plugins: Vec<_> = self
 		.plugins
 		.read()

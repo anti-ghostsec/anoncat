@@ -28,7 +28,8 @@ struct Plugin {
 	manifest_error: Option<String>,
 	capabilities: Option<Capabilities>,
 	approval: Option<Approval>,
-	/// Whether the stored approval covers what the manifest asks for now.
+	/// Whether the stored approval covers what the manifest asks for now, for
+	/// its files as they are now.
 	approved: bool,
 	alerts: Vec<Alert>,
 }
@@ -54,10 +55,8 @@ async fn list(services: &crate::State) -> Result<ListResponse> {
 		out.push(match manifest {
 			| Ok(m) => {
 				let capabilities = m.capabilities();
-				let approved = capabilities.is_empty()
-					|| approval
-						.as_ref()
-						.is_some_and(|a| a.capabilities.covers(&capabilities));
+				// Covers what it asks for, and its files are the ones approved.
+				let approved = plugins.is_approved(&name, &m).await;
 
 				Plugin {
 					name,
