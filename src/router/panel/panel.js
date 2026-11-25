@@ -371,14 +371,16 @@ pages.users = async (main, params) => {
 
 	// The list leaves out suspension; the per-user details have it. Each
 	// person's backup account on the other anoncat server shows with them.
-	await Promise.all(res.users.map(async (u) => {
-		const [details, twin] = await Promise.all([
-			u.deactivated ? null : api("GET", `/_synapse/admin/v2/users/${enc(u.name)}`).catch(() => null),
-			TWIN ? twinApi("GET", `/_synapse/admin/v2/users/${enc(accountsOf(u.name)[1])}`).catch(() => null) : null,
-		]);
-		u.suspended = details?.suspended ?? false;
-		u.twin = twin && { deactivated: Boolean(twin.deactivated), locked: Boolean(twin.locked), suspended: Boolean(twin.suspended) };
-	}));
+	// One request per server for the whole page, not one per person: over
+	// Tor each request costs about a second.
+	const localparts = res.users.map((u) => localpartOf(u.name));
+	const states = (call) => call("POST", "/_anoncat/admin/v1/users/states", { localparts }).then((r) => r.states).catch(() => null);
+	const [here, there] = await Promise.all([states(api), TWIN ? states(twinApi) : null]);
+	for (const u of res.users) {
+		const lp = localpartOf(u.name);
+		u.suspended = here?.[lp]?.suspended ?? false;
+		u.twin = there ? there[lp] || null : null;
+	}
 	const backupTags = (u) => {
 		if (!TWIN) return null;
 		const t = u.twin;
@@ -1126,8 +1128,10 @@ function videoBox(player) {
 	const volume = h("input", { class: "vvol", type: "range", min: "0", max: "1", step: "0.05", value: "1", "aria-label": "Volume" });
 	const full = h("button", { class: "vbtn", type: "button", title: "Full screen (f)" }, "\u2922");
 	const box = h("div", { class: "vbox", tabindex: "0" }, player, h("div", { class: "vbar" }, play, seek, clock, sound, volume, full));
+	// The <video> in the box now: the one given, or whatever replaced it.
+	const cur = () => box.querySelector("video") || player;
 	let dragging = false;
-	const toggle = () => player.paused || player.ended ? player.play().catch(() => {}) : player.pause();
+	const toggle = () => cur().paused || cur().ended ? cur().play().catch(() => {}) : cur().pause();
 	const fullscreen = () => {
 		const open = document.fullscreenElement || document.webkitFullscreenElement;
 		if (open) return void (document.exitFullscreen || document.webkitExitFullscreen).call(document);
@@ -1135,37 +1139,45 @@ function videoBox(player) {
 		Promise.resolve(ask?.call(box)).catch((e) => toast(`Couldn't go full screen: ${e.message}`));
 	};
 	const show = () => {
-		play.textContent = player.paused || player.ended ? "▶" : "⏸";
-		sound.textContent = player.muted || player.volume === 0 ? "\u{1F507}" : "\u{1F50A}";
-		clock.textContent = `${time(player.currentTime)} / ${time(player.duration)}`;
-		if (!dragging && Number.isFinite(player.duration) && player.duration > 0) seek.value = String(Math.round(player.currentTime / player.duration * 1000));
+		play.textContent = cur().paused || cur().ended ? "▶" : "⏸";
+		sound.textContent = cur().muted || cur().volume === 0 ? "\u{1F507}" : "\u{1F50A}";
+		clock.textContent = `${time(cur().currentTime)} / ${time(cur().duration)}`;
+		if (!dragging && Number.isFinite(cur().duration) && cur().duration > 0) seek.value = String(Math.round(cur().currentTime / cur().duration * 1000));
 	};
 	play.addEventListener("click", toggle);
-	player.addEventListener("click", toggle);
-	player.addEventListener("dblclick", fullscreen);
+	// On the box, not the <video>: Tor Browser's click-to-play (NoScript)
+	// can swap the element for a new one, which the old listeners miss.
+	box.addEventListener("click", (e) => { if (e.target.tagName === "VIDEO") toggle(); });
+	box.addEventListener("dblclick", (e) => { if (e.target.tagName === "VIDEO") fullscreen(); });
 	full.addEventListener("click", fullscreen);
-	sound.addEventListener("click", () => { player.muted = !player.muted; if (!player.muted && player.volume === 0) player.volume = volume.value = 1; });
-	volume.addEventListener("input", () => { player.volume = Number(volume.value); player.muted = player.volume === 0; });
+	sound.addEventListener("click", () => { cur().muted = !cur().muted; if (!cur().muted && cur().volume === 0) cur().volume = volume.value = 1; });
+	volume.addEventListener("input", () => { cur().volume = Number(volume.value); cur().muted = cur().volume === 0; });
 	seek.addEventListener("input", () => {
 		dragging = true;
-		if (Number.isFinite(player.duration)) clock.textContent = `${time(seek.value / 1000 * player.duration)} / ${time(player.duration)}`;
+		if (Number.isFinite(cur().duration)) clock.textContent = `${time(seek.value / 1000 * cur().duration)} / ${time(cur().duration)}`;
 	});
 	seek.addEventListener("change", () => {
 		dragging = false;
-		if (Number.isFinite(player.duration)) player.currentTime = seek.value / 1000 * player.duration;
+		if (Number.isFinite(cur().duration)) cur().currentTime = seek.value / 1000 * cur().duration;
 	});
 	box.addEventListener("keydown", (e) => {
 		if (e.target.closest("input")) return;
 		if (e.key === " " || e.key === "k") toggle();
 		else if (e.key === "f") fullscreen();
-		else if (e.key === "m") player.muted = !player.muted;
-		else if (e.key === "ArrowRight") player.currentTime = Math.min(player.duration || 0, player.currentTime + 5);
-		else if (e.key === "ArrowLeft") player.currentTime = Math.max(0, player.currentTime - 5);
+		else if (e.key === "m") cur().muted = !cur().muted;
+		else if (e.key === "ArrowRight") cur().currentTime = Math.min(cur().duration || 0, cur().currentTime + 5);
+		else if (e.key === "ArrowLeft") cur().currentTime = Math.max(0, cur().currentTime - 5);
 		else return;
 		e.preventDefault();
 		e.stopPropagation();
 	});
-	for (const ev of ["play", "pause", "ended", "timeupdate", "durationchange", "loadedmetadata", "volumechange"]) player.addEventListener(ev, show);
+	// Media events don't bubble, but the capture phase still passes the box.
+	for (const ev of ["play", "playing", "pause", "ended", "timeupdate", "durationchange", "loadedmetadata", "volumechange"]) box.addEventListener(ev, show, true);
+	// And a slow redraw, for players whose events never reach here at all.
+	let shown = false;
+	const tick = setInterval(() => {
+		if (box.isConnected) { shown = true; show(); } else if (shown) clearInterval(tick);
+	}, 500);
 	show();
 	return box;
 }
@@ -1661,7 +1673,9 @@ pages.badfiles = async (main) => {
 		reload();
 	};
 	const scan = async () => {
-		const r = await attempt("Scan started", () => api("POST", `${BASE}/scan`, {}));
+		// Both servers: each holds its own copies of files.
+		const r = await attempt(TWIN ? "Scan started on both servers" : "Scan started", () => Promise.all(servers().map((call, i) =>
+			call("POST", `${BASE}/scan`, {}).catch((err) => { if (i === 0) throw err; return null; }))));
 		if (r) setTimeout(reload, 2000);
 	};
 
@@ -1687,7 +1701,7 @@ pages.badfiles = async (main) => {
 		h("h1", {}, "Known bad files"),
 		h("p", { class: "muted" },
 			"Fingerprints of files that must never come in again. A matching upload from someone here is refused; a matching file from another server is swapped for the stand-in before anyone sees it, and reported. ",
-			"Swapping media adds its fingerprints here by itself.",
+			"Swapping media, or deleting it from Reports, adds its fingerprints here by itself.",
 			TWIN ? ` The list is shared with ${TWIN} within a minute, both ways.` : ""),
 		h("p", { class: "muted small" },
 			"Two kinds: SHA-256 matches only the very same file; PDQ (Meta's open perceptual hash, the usual format for shared lists) matches the same picture resized, re-encoded or lightly edited. ",
@@ -2058,12 +2072,13 @@ function mediaActions(mxc, { info, compact = false, onDeleted, onChanged, onSwap
 			compact ? null : h("button", { class: cls, type: "button", title: "Rooms it was posted in, and who uploaded it", onclick: thenAsk(() => navigate("lookup", { q: mxc })) }, "Where from?"),
 			show,
 			swap,
-			i.stored ? h("button", { class: compact ? "danger tiny" : "danger small", type: "button", onclick: thenAsk(async () => {
-				const text = i.local
-					? `${mxc}\nUploaded here${i.uploader ? ` by ${i.uploader}` : ""}. It's gone for good, for everyone, including other servers that ask for it.`
-					: `${mxc}\nOnly this server's copy goes. It's fetched again if someone here opens it, unless it's swapped or its server is blocked. To get rid of it for good, swap it instead.`;
+			// Another server's file: only Swap gets rid of it for good (a deleted
+			// copy is fetched again). An upload from here: deleting it also
+			// remembers its fingerprints, so it can't be uploaded again.
+			i.stored && i.local ? h("button", { class: compact ? "danger tiny" : "danger small", type: "button", onclick: thenAsk(async () => {
+				const text = `${mxc}\nUploaded here${i.uploader ? ` by ${i.uploader}` : ""}. It's gone for good, for everyone, including other servers that ask for it, and the same file can't be uploaded again.`;
 				if (!(await ask("Delete this media?", { text, confirm: "Delete", danger: true }))) return;
-				if (await attempt("Deleted", () => api("DELETE", path))) { blankMedia(mxc, "Deleted"); i.stored = false; draw(i); onDeleted?.(); }
+				if (await attempt("Deleted", () => api("DELETE", `${path}?remember=true`))) { blankMedia(mxc, "Deleted"); i.stored = false; draw(i); onDeleted?.(); }
 			}) }, "Delete") : null,
 			!i.local && !i.server_blocked && !i.media_blocked ? h("button", { class: cls, type: "button", title: `Stop fetching and showing media from ${server}; people here still talk with it`, onclick: thenAsk(async () => {
 				if (await blockMediaFrom(server)) { i.media_blocked = true; draw(i); onChanged?.(); }

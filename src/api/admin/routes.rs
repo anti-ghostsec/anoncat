@@ -51,6 +51,7 @@ pub fn build(server: &Server) -> Router<State> {
 		.route("/_anoncat/admin/v1/media/cached/purge", post(a::cached_media::purge_route))
 		.route("/_anoncat/admin/v1/moderation/notes", post(m::notes_route))
 		.route("/_anoncat/admin/v1/moderation/backlog", post(m::backlog_route).merge(get(m::backlog_status_route)))
+		.route("/_anoncat/admin/v1/users/states", post(a::user_states::states_route))
 		.route("/_anoncat/admin/v1/badfiles", get(a::badfiles::list_route))
 		.route("/_anoncat/admin/v1/badfiles/export", get(a::badfiles::export_route))
 		.route("/_anoncat/admin/v1/badfiles/import", post(a::badfiles::import_route))

@@ -255,24 +255,32 @@ impl Service {
 		if self.db.search_mxc_metadata_prefix(&parts).await.is_ok() {
 			// Its fingerprints go on the known bad files list first, so the
 			// same picture is caught wherever it turns up again.
-			if let Ok(file) = self.get_stored(&parts).await {
-				let print = self.fingerprint(&file.content);
-				let note = format!("swapped: {mxc}");
-				self.services
-					.moderation
-					.add_bad_file(&print, &note, "swap");
-				// Not a picture: a video's frames catch its re-encoded copies.
-				if print.pdq.is_none() {
-					let frames = self.video_frame_prints(&file.content).await;
-					self.services
-						.moderation
-						.add_bad_frames(&frames, &note, "swap");
-				}
-			}
+			self.remember_bad(&parts, &format!("swapped: {mxc}"), "swap")
+				.await;
 			self.delete(&parts).await?;
 		}
 
 		Ok(())
+	}
+
+	/// Puts a stored file's fingerprints on the known bad files list (a
+	/// video's frames too, which catch its re-encoded copies), so the same
+	/// file is refused or swapped wherever it turns up again. Nothing when
+	/// there's no stored copy to read.
+	pub async fn remember_bad(&self, parts: &Mxc<'_>, note: &str, source: &str) {
+		let Ok(file) = self.get_stored(parts).await else {
+			return;
+		};
+		let print = self.fingerprint(&file.content);
+		self.services
+			.moderation
+			.add_bad_file(&print, note, source);
+		if print.pdq.is_none() {
+			let frames = self.video_frame_prints(&file.content).await;
+			self.services
+				.moderation
+				.add_bad_frames(&frames, note, source);
+		}
 	}
 
 	/// [`swap`](Self::swap), and the same for the thumbnails the messages

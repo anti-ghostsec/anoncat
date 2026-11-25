@@ -16,6 +16,7 @@ pub(crate) mod plugins;
 pub(crate) mod status;
 pub(crate) mod storage;
 pub(crate) mod twin;
+pub(crate) mod user_states;
 pub(crate) mod welcome;
 
 use axum::http::{HeaderMap, header::AUTHORIZATION};

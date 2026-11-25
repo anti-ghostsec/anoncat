@@ -4,7 +4,7 @@
 use axum::{
 	Json,
 	body::Bytes,
-	extract::{Path, State},
+	extract::{Path, RawQuery, State},
 	http::{HeaderMap, Uri, header},
 	response::IntoResponse,
 };
@@ -270,18 +270,31 @@ pub(crate) async fn item_route(
 	}))
 }
 
-/// `DELETE /_anoncat/admin/v1/media/item/{server}/{media_id}`: an upload from
-/// here is gone for good; another server's is only this server's copy.
+/// `DELETE /_anoncat/admin/v1/media/item/{server}/{media_id}[?remember=true]`:
+/// an upload from here is gone for good; another server's is only this
+/// server's copy.
 pub(crate) async fn delete_route(
 	State(services): State<crate::State>,
 	headers: HeaderMap,
 	Path((server, media_id)): Path<(String, String)>,
+	RawQuery(raw): RawQuery,
 ) -> Result<Json<DeletedResponse>> {
 	super::require_admin_token(&services, &headers).await?;
 	let link = item_mxc(&server, &media_id)?;
 	let mxc: Mxc<'_> = link.as_str().try_into()?;
 	if services.media.media_entry(&mxc).await.is_none() {
 		return Err!(Request(NotFound("This server has no copy of it.")));
+	}
+	let remember = raw
+		.as_deref()
+		.unwrap_or_default()
+		.split('&')
+		.any(|pair| pair == "remember=true");
+	if remember {
+		services
+			.media
+			.remember_bad(&mxc, &format!("deleted: {link}"), "delete")
+			.await;
 	}
 	if services.globals.server_is_ours(mxc.server_name) {
 		services.media.delete(&mxc).await?;

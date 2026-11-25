@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use axum::{
 	Router,
 	extract::Request,
-	http::{HeaderValue, StatusCode, header},
+	http::{HeaderMap, HeaderValue, StatusCode, header},
 	middleware::{self, Next},
 	response::{IntoResponse, Redirect, Response},
 	routing::get,
@@ -96,19 +96,54 @@ pub(crate) fn public_router(app: Router, panel: bool) -> Router {
 }
 
 fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
-	Router::new()
+	let router = Router::new()
 		.route("/_anoncat/panel", get(async || { Redirect::permanent("/_anoncat/panel/") }))
-		.route("/_anoncat/panel/", get(async || { asset(INDEX, "text/html; charset=utf-8") }))
-		.route("/_anoncat/panel/panel.js", get(async || { asset(SCRIPT, "text/javascript; charset=utf-8") }))
-		.route("/_anoncat/panel/panel.css", get(async || { asset(STYLE, "text/css; charset=utf-8") }))
+		.route("/_anoncat/panel/", get(async |h: HeaderMap| { asset(&h, INDEX, "text/html; charset=utf-8") }))
+		.route(
+			"/_anoncat/panel/panel.js",
+			get(async |h: HeaderMap| { asset(&h, SCRIPT, "text/javascript; charset=utf-8") }),
+		)
+		.route(
+			"/_anoncat/panel/panel.css",
+			get(async |h: HeaderMap| { asset(&h, STYLE, "text/css; charset=utf-8") }),
+		);
+
+	// The panel's own files only: they hold no secrets, and over Tor the
+	// script shrinks from ~175 kB to ~53 kB.
+	#[cfg(feature = "gzip_compression")]
+	let router = router.layer(tower_http::compression::CompressionLayer::new().gzip(true));
+
+	router
 }
 
-fn asset(body: &'static str, content_type: &'static str) -> Response {
-	let mut response = body.into_response();
+/// Built into the binary, so a hash of the text changes only with an update.
+fn etag(body: &str) -> String {
+	use std::hash::{DefaultHasher, Hasher};
+
+	let mut hasher = DefaultHasher::new();
+	hasher.write(body.as_bytes());
+	format!("\"{:016x}\"", hasher.finish())
+}
+
+/// Browsers keep a copy and ask each time whether it changed (`no-cache`):
+/// an unchanged file costs one tiny 304 instead of the whole download.
+fn asset(request: &HeaderMap, body: &'static str, content_type: &'static str) -> Response {
+	let tag = etag(body);
+	let unchanged = request
+		.get(header::IF_NONE_MATCH)
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|value| value.split(',').any(|v| v.trim().trim_start_matches("W/") == tag));
+
+	let mut response = if unchanged { StatusCode::NOT_MODIFIED.into_response() } else { body.into_response() };
 	let headers = response.headers_mut();
-	headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+	if !unchanged {
+		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+	}
+	if let Ok(value) = HeaderValue::from_str(&tag) {
+		headers.insert(header::ETAG, value);
+	}
 	headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
-	headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
 	headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 	headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 	response
