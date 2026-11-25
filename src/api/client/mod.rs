@@ -179,7 +179,7 @@ pub(crate) use self::{
 	user_directory::search_users_route,
 	versions::get_supported_versions_route,
 	voip::turn_server_route,
-	well_known::{well_known_client, well_known_support},
+	well_known::{anoncat_addresses, well_known_client, well_known_support},
 };
 pub use self::{
 	context::{ContextArgs, event_context},

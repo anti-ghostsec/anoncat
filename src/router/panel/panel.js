@@ -266,6 +266,28 @@ const pages = {};
 
 pages.dashboard = async (main) => {
 	const s = await api("GET", "/_anoncat/admin/v1/status");
+	TWIN = s.twin_server || "";
+	twinLoading = Promise.resolve(TWIN);
+	// The other anoncat server's health and both servers' newest backups.
+	const [t, bHere, bTwin] = await Promise.all([
+		TWIN ? twinApi("GET", "/_anoncat/admin/v1/status").catch(() => null) : null,
+		api("GET", "/_anoncat/admin/v1/backups").catch(() => null),
+		TWIN ? twinApi("GET", "/_anoncat/admin/v1/backups").catch(() => null) : null,
+	]);
+	const backupStat = (b, name) => {
+		const newest = b?.backups?.[b.backups.length - 1];
+		if (!b) return stat(`Newest backup (${name})`, "\u2014", "couldn't ask");
+		if (!newest) return stat(`Newest backup (${name})`, "none", b.path ? "none made yet" : "backups are off");
+		const mins = Math.round((Date.now() - newest.ts) / 60000);
+		const card = stat(`Newest backup (${name})`, mins < 1 ? "just now" : `${duration(mins * 60)} ago`, date(newest.ts));
+		if (mins > 60) card.classList.add("warn");
+		return card;
+	};
+	const failover = s.failover && s.failover.serving && s.failover.serving !== "vps"
+		? h("p", { class: "error" }, s.failover.serving === "home"
+			? `Running on the home standby since ${date(s.failover.since * 1000)}: the VPS was down. Hand back when it's fixed: sudo anoncat-failover giveback`
+			: `Failover state: ${s.failover.serving} since ${date(s.failover.since * 1000)}. See sudo anoncat-failover status at home.`)
+		: null;
 	$("#server-name").textContent = s.server_name;
 	const diskUsed = s.disk_total && s.disk_available !== null ? s.disk_total - s.disk_available : null;
 	const ramUsed = s.ram_total && s.ram_available !== null ? s.ram_total - s.ram_available : null;
@@ -280,12 +302,22 @@ pages.dashboard = async (main) => {
 
 	fill(main, 
 		h("h1", {}, "Dashboard"),
+		failover,
 		h("div", { class: "grid" },
 			stat("Disk (vault)", diskUsed !== null ? `${((diskUsed / s.disk_total) * 100).toFixed(0)}%` : "—", `${bytes(diskUsed)} of ${bytes(s.disk_total)}`, s.disk_total ? meter(diskUsed / s.disk_total) : null),
 			stat("System memory", ramUsed !== null ? `${((ramUsed / s.ram_total) * 100).toFixed(0)}%` : "—", `${bytes(s.ram_available)} available`, s.ram_total ? meter(ramUsed / s.ram_total) : null),
 			serverMemory(s),
 			reachableStat(s.reachable),
-			stat("Uptime", duration(s.uptime_secs), s.version)),
+			stat("Uptime", duration(s.uptime_secs), s.version),
+			backupStat(bHere, ourServer())),
+		TWIN ? h("h2", {}, TWIN) : null,
+		TWIN ? (t ? h("div", { class: "grid" },
+			serverMemory(t),
+			reachableStat(t.reachable),
+			stat("Uptime", duration(t.uptime_secs), t.version),
+			backupStat(bTwin, TWIN),
+			stat("Open reports", String(t.open_reports), "shown together on Reports"))
+			: h("p", { class: "error" }, `${TWIN} doesn't answer the panel.`)) : null,
 		h("h2", {}, "Cleanup"),
 		table(["Rule", "Setting"], [
 			["Runs every", duration(c.interval_secs)],
@@ -1402,6 +1434,17 @@ const accountsOf = (userId) => {
 	if (!TWIN || !isOurs(server)) return [userId];
 	return [`@${localpartOf(userId)}:${ourServer()}`, `@${localpartOf(userId)}:${TWIN}`];
 };
+// The switch between the two anoncat servers on pages that show one server's
+// own state (logs, backups, cleanup): which is shown and its API.
+async function serverPick(page, params) {
+	await twinServer();
+	const onTwin = Boolean(TWIN) && params.get("on") === "twin";
+	const keep = Object.fromEntries([...params].filter(([k]) => k !== "on"));
+	const pick = TWIN ? h("span", { class: "segmented" },
+		h("button", { type: "button", class: onTwin ? "ghost small" : "small", onclick: () => navigate(page, keep) }, ourServer()),
+		h("button", { type: "button", class: onTwin ? "small" : "ghost small", onclick: () => navigate(page, { ...keep, on: "twin" }) }, TWIN)) : null;
+	return { call: onTwin ? twinApi : api, onTwin, name: onTwin ? TWIN : ourServer(), pick };
+}
 // Every anoncat server: this one, then the other.
 const servers = () => (TWIN ? [api, twinApi] : [api]);
 // Where a file's preview, full view and player come from: the server that
@@ -2554,8 +2597,12 @@ function editLimit(kind, value) {
 	return String(value);
 }
 
-pages.cleanup = async (main) => {
+pages.cleanup = async (main, params) => {
+	const { call: api, onTwin, name, pick } = await serverPick("cleanup", params);
 	const res = await api("GET", CLEANUP);
+	// Limits saved on this server are saved on the other one too, unless
+	// unticked: both normally keep the same rules.
+	const both = TWIN ? h("input", { type: "checkbox", checked: true }) : null;
 	const inputs = {};
 	const rows = CLEANUP_FIELDS.map(([key, limit, label, kind]) => {
 		const override = res.overrides[limit];
@@ -2571,11 +2618,19 @@ pages.cleanup = async (main) => {
 	const save = async () => {
 		const body = {};
 		for (const [key] of CLEANUP_FIELDS) body[key] = inputs[key].value.trim() || null;
-		if (await attempt("Saved", () => api("PUT", CLEANUP, body))) render();
+		const other = both?.checked ? (onTwin ? window.api : twinApi) : null;
+		if (await attempt(other ? "Saved on both servers" : "Saved", async () => {
+			await api("PUT", CLEANUP, body);
+			if (other) await other("PUT", CLEANUP, body);
+		})) render();
 	};
 	const reset = async () => {
 		const body = Object.fromEntries(CLEANUP_FIELDS.map(([key]) => [key, null]));
-		if (await attempt("Back to the config file", () => api("PUT", CLEANUP, body))) render();
+		const other = both?.checked ? (onTwin ? window.api : twinApi) : null;
+		if (await attempt("Back to the config file", async () => {
+			await api("PUT", CLEANUP, body);
+			if (other) await other("PUT", CLEANUP, body);
+		})) render();
 	};
 	const runNow = async () => {
 		if (!(await ask("Run cleanup now?", { text: "Deletes whatever the limits in force say should go: expired media, empty rooms and, if set, old message history. This can't be undone.", confirm: "Run cleanup", danger: true }))) return;
@@ -2603,11 +2658,13 @@ pages.cleanup = async (main) => {
 
 	fill(main, 
 		h("h1", {}, "Cleanup"),
+		pick ? h("div", { class: "toolbar" }, pick, h("span", { class: "muted small" }, `Showing ${name}.`)) : null,
 		h("p", { class: "muted" }, "Limits for the scheduled cleanup. A value set here replaces the config file's cleanup_* option until you clear it; leave a box empty to use the config file. Durations like 30d, 12h; sizes like 50 GiB; 0 turns a rule off."),
 		table(["Rule", "In force", "Config file", "Set here"], rows),
 		h("div", { class: "toolbar" },
 			h("button", { onclick: save }, "Save"),
 			h("button", { class: "ghost", onclick: reset }, "Use the config file for all"),
+			both ? h("label", { class: "small" }, both, ` also on ${onTwin ? ourServer() : TWIN}`) : null,
 			h("div", { class: "grow" }),
 			res.running ? h("span", { class: "tag warn" }, "running…") : h("button", { class: "danger", onclick: runNow }, "Run cleanup now")),
 		h("h2", {}, "Last runs"),
@@ -2621,7 +2678,8 @@ pages.cleanup = async (main) => {
 
 const BACKUPS = "/_anoncat/admin/v1/backups";
 
-pages.backups = async (main) => {
+pages.backups = async (main, params) => {
+	const { call: api, name, pick } = await serverPick("backups", params);
 	const s = await api("GET", BACKUPS);
 	const newest = s.backups[s.backups.length - 1];
 	const ageHours = newest ? (Date.now() - newest.ts) / 3600000 : null;
@@ -2642,6 +2700,7 @@ pages.backups = async (main) => {
 	const last = s.last;
 	fill(main, ...[
 		h("h1", {}, "Backups"),
+		pick ? h("div", { class: "toolbar" }, pick, h("span", { class: "muted small" }, `Showing ${name}'s backups. Both are made every 15 minutes and pulled to the home standby.`)) : null,
 		!s.path
 			? h("p", { class: "error" }, "Backups are off: set database_backup_path (inside the vault) and database_backups_to_keep in the config.")
 			: h("div", { class: "grid" },
@@ -2672,10 +2731,11 @@ pages.backups = async (main) => {
 pages.logs = async (main, params) => {
 	const level = params.get("level") || "info";
 	const q = (params.get("q") || "").toLowerCase();
-	const res = await api("GET", `/_anoncat/admin/v1/logs?level=${enc(level)}&limit=2000`);
+	const { call, onTwin, pick } = await serverPick("logs", params);
+	const res = await call("GET", `/_anoncat/admin/v1/logs?level=${enc(level)}&limit=2000`);
 	const lines = res.lines.filter((l) => !q || l.message.toLowerCase().includes(q) || l.target.toLowerCase().includes(q));
 	const text = lines.slice().reverse().map((l) => `${new Date(l.ts).toLocaleTimeString()} ${l.level.padEnd(5)} ${l.target.replace(/^tuwunel_/, "")}: ${l.message}`).join("\n");
-	const go = (changes) => navigate("logs", { level, q, ...changes });
+	const go = (changes) => navigate("logs", { level, q, on: onTwin ? "twin" : "", ...changes });
 
 	fill(main, 
 		h("h1", {}, "Logs"),
@@ -2688,7 +2748,8 @@ pages.logs = async (main, params) => {
 					return o;
 				})),
 			h("input", { placeholder: "Filter", value: params.get("q") || "", onkeydown: (e) => e.key === "Enter" && go({ q: e.target.value }) }),
-			h("button", { class: "ghost small", onclick: () => render() }, "Refresh")),
+			h("button", { class: "ghost small", onclick: () => render() }, "Refresh"),
+			pick),
 		lines.length ? h("pre", { class: "output logs" }, text) : h("p", { class: "muted" }, "Nothing logged at this level yet."));
 };
 

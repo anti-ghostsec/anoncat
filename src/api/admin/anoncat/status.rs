@@ -34,6 +34,9 @@ pub(crate) struct Response {
 	open_reports: usize,
 	/// The cleanup limits in force (panel overrides, else the config).
 	cleanup: Limits,
+	/// Written by ops/failover/anoncat-failover next to the database while
+	/// the home standby serves: `{"serving": "home", "since": <epoch>}`.
+	failover: Option<serde_json::Value>,
 }
 
 pub(crate) async fn anoncat_status_route(
@@ -68,6 +71,10 @@ pub(crate) async fn anoncat_status_route(
 		reachable: services.moderation.reachability(),
 		open_reports: services.moderation.reports(false, usize::MAX).await.len(),
 		cleanup: services.cleanup.limits(),
+		failover: path
+			.parent()
+			.and_then(|dir| std::fs::read(dir.join("failover.json")).ok())
+			.and_then(|raw| serde_json::from_slice(&raw).ok()),
 	}))
 }
 

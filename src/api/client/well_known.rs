@@ -6,6 +6,7 @@ use std::{
 use axum::{
 	Json,
 	extract::State,
+	http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE},
 	response::{IntoResponse, Response},
 };
 use ruma::api::{
@@ -26,6 +27,38 @@ const DIRECT_KEY: &str = "org.anoncat.direct";
 
 /// How long a direct address netd hasn't refreshed is still offered.
 const DIRECT_FRESH: Duration = Duration::from_secs(3 * 60);
+
+/// # `GET /.well-known/anoncat/addresses.json`
+///
+/// The signed list of anoncat's current addresses (ops/addresses), kept as
+/// `public/addresses.json` next to the database, served exactly as stored.
+/// Apps carry the key that signed it, and read it from several places, so
+/// they find the server again after one of its names stops working. 404
+/// when there's no list.
+pub(crate) async fn anoncat_addresses(State(services): State<crate::State>) -> Result<Response> {
+	let Some(path) = services
+		.config
+		.database_path
+		.parent()
+		.map(|dir| dir.join("public").join("addresses.json"))
+	else {
+		return Err!(Request(NotFound("No address list.")));
+	};
+
+	let Ok(body) = tokio::fs::read(&path).await else {
+		return Err!(Request(NotFound("No address list.")));
+	};
+
+	Ok((
+		[
+			(CONTENT_TYPE, "application/json"),
+			(CACHE_CONTROL, "no-cache"),
+			(ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+		],
+		body,
+	)
+		.into_response())
+}
 
 /// # `GET /.well-known/matrix/client`
 ///

@@ -44,7 +44,9 @@ echo "$CC"
 
 step "DNS: $DOMAIN -> this machine"
 install -m 0755 "$OPS/vps/njalla-dns" "$LIB/"
-records=(A @ "$v4" CAA @ '0 issue "letsencrypt.org"')
+# Certificates only from Let's Encrypt, only over DNS (Njalla's API): nobody
+# holding an address anoncat.cc points at (a relay, say) can get one.
+records=(A @ "$v4" CAA @ - CAA @ '0 issue "letsencrypt.org; validationmethods=dns-01"' CAA @ '0 issuewild ";"')
 [[ -n $v6 ]] && records+=(AAAA @ "$v6")
 "$LIB/njalla-dns" "$TOKEN" "$DOMAIN" "${records[@]}"
 

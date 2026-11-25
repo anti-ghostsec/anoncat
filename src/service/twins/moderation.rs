@@ -8,6 +8,7 @@
 //! which the source adds to its own. Removing an entry takes removing it on
 //! both, as the panel does.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as b64};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +28,10 @@ pub struct Mirror {
 	/// The known bad files, as exported.
 	#[serde(default)]
 	pub bad_files: String,
+	/// The admin's own stand-in picture (base64), none when the built-in
+	/// ones are used.
+	#[serde(default)]
+	pub stand_in: Option<String>,
 }
 
 /// What the twin side answers.
@@ -77,6 +82,18 @@ pub async fn apply_moderation(&self, mirror: Mirror) -> Result<MirrorAnswer> {
 		info!(added, "Known bad files taken from the source server");
 	}
 
+	let theirs = mirror.stand_in.as_deref().and_then(|data| b64.decode(data).ok());
+	let ours = moderation.custom_stand_in().map(|stand_in| stand_in.content.clone());
+	if theirs != ours {
+		match theirs {
+			| Some(picture) => {
+				moderation.set_custom_stand_in(&picture)?;
+				info!("Stand-in picture taken from the source server");
+			},
+			| None => moderation.clear_custom_stand_in(),
+		}
+	}
+
 	Ok(MirrorAnswer {
 		bad_files: moderation.export_bad_files().await,
 		bad_file_count: moderation.bad_file_count(),
@@ -103,8 +120,11 @@ pub(super) async fn sync_moderation(&self, api: &super::source::Api<'_>) -> Resu
 	let settings = serde_json::to_value(moderation.settings()).unwrap_or_default();
 	let key = moderation.key();
 	let bad_files = moderation.export_bad_files().await;
+	let stand_in = moderation
+		.custom_stand_in()
+		.map(|stand_in| b64.encode(&stand_in.content));
 	let digest = sha256::hash(
-		serde_json::to_vec(&(&settings, &key, &bad_files)).unwrap_or_default(),
+		serde_json::to_vec(&(&settings, &key, &bad_files, &stand_in)).unwrap_or_default(),
 	);
 
 	let state_path = ["_anoncat", "twin", "v1", "moderation"];
@@ -122,7 +142,7 @@ pub(super) async fn sync_moderation(&self, api: &super::source::Api<'_>) -> Resu
 		return Ok(());
 	}
 
-	let mirror = Mirror { settings, key, bad_files };
+	let mirror = Mirror { settings, key, bad_files, stand_in };
 	match call::<_, MirrorAnswer>(api, Method::PUT, &state_path, &mirror).await {
 		| Ok(answer) => {
 			let (added, _) = moderation.import_bad_files(&answer.bad_files, "from the other anoncat server");
