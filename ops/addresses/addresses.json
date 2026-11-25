@@ -1,0 +1,25 @@
+{
+  "servers": [
+    {
+      "server_name": "anoncat.gleeze.com",
+      "homeservers": [
+        "https://anoncat.gleeze.com",
+        "http://4v43hgwscgo2sika6mgh27vyz7cyhv6jgl66uvu3frfaim37xj43coad.onion"
+      ]
+    },
+    {
+      "server_name": "anoncat.cc",
+      "homeservers": [
+        "https://anoncat.cc",
+        "http://jhkgfbdp662iilxddkwg2mk64lbwkuynaq6lypyt4nkx5lk2yh63pqqd.onion"
+      ]
+    }
+  ],
+  "lists": [
+    "https://anoncat.cc/.well-known/anoncat/addresses.json",
+    "https://anoncat.gleeze.com/.well-known/anoncat/addresses.json",
+    "https://raw.githubusercontent.com/anti-ghostsec/anoncat/anoncat/ops/addresses/addresses.signed.json",
+    "http://jhkgfbdp662iilxddkwg2mk64lbwkuynaq6lypyt4nkx5lk2yh63pqqd.onion/.well-known/anoncat/addresses.json",
+    "http://4v43hgwscgo2sika6mgh27vyz7cyhv6jgl66uvu3frfaim37xj43coad.onion/.well-known/anoncat/addresses.json"
+  ]
+}

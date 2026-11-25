@@ -1,0 +1,82 @@
+#!/bin/bash
+# anoncat-addresses: the signed list of anoncat's addresses (plan 5 in
+# PLAN.md). Apps carry the public key and fetch the list from every place
+# it names; if a name stops working, the list tells them where the server
+# is now. Run at home as root, with the vault unlocked:
+#
+#   anoncat-addresses keygen     make the signing key (once), print its
+#                                public half for the apps
+#   anoncat-addresses sign       sign ops/addresses/addresses.json into
+#                                ops/addresses/addresses.signed.json
+#   anoncat-addresses publish    put the signed list on both servers (VPS,
+#                                over the tunnel) and here, for a failover
+#   anoncat-addresses pubkey     print the public key again
+#
+# The private key stays in this PC's vault (secrets/address-signing.pem),
+# never on the VPS: taking over the VPS can't move people elsewhere. Keep an
+# offline copy too; a lost key means a new app release to replace it.
+#
+# The signed file is JSON: {"v":1, "list":"<the list, as a string>",
+# "sig":"<base64 Ed25519 signature of that string's UTF-8 bytes>",
+# "key":"<base64 public key>"}. The list adds "issued" and "expires" (Unix
+# seconds) to addresses.json; apps keep the newest valid one.
+set -euo pipefail
+
+DATA=/Drives/server/data
+KEY=$DATA/secrets/address-signing.pem
+HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+LIST=$HERE/addresses.json
+SIGNED=$HERE/addresses.signed.json
+VALID_DAYS=365
+VPS_KEY=/home/nully/.ssh/anoncat-vps
+VPS_KNOWN=/home/nully/.ssh/known_hosts_vps
+
+die() { echo "anoncat-addresses: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "run as root"
+mountpoint -q "$DATA" || die "the vault is locked"
+
+pubkey() { openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | base64 -w0; }
+
+case ${1:-} in
+	keygen)
+		[[ ! -e $KEY ]] || die "$KEY exists already; the apps carry its public half"
+		install -d -m 0700 "$DATA/secrets"
+		( umask 077; openssl genpkey -algorithm ed25519 -out "$KEY" )
+		echo "public key (for the apps): $(pubkey)"
+		;;
+	pubkey) pubkey; echo ;;
+	sign)
+		[[ -f $KEY ]] || die "no key yet: anoncat-addresses keygen"
+		tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+		python3 -I - "$LIST" "$VALID_DAYS" > "$tmp/list" <<'PY'
+import json, sys, time
+body = json.load(open(sys.argv[1]))
+now = int(time.time())
+body = {"v": 1, "issued": now, "expires": now + int(sys.argv[2]) * 86400, **body}
+sys.stdout.write(json.dumps(body, separators=(",", ":"), sort_keys=True))
+PY
+		openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$tmp/list" -out "$tmp/sig"
+		openssl pkeyutl -verify -pubin -inkey <(openssl pkey -in "$KEY" -pubout) -rawin \
+			-in "$tmp/list" -sigfile "$tmp/sig" >/dev/null || die "the signature doesn't verify"
+		python3 -I - "$tmp/list" "$tmp/sig" "$(pubkey)" > "$SIGNED" <<'PY'
+import base64, json, sys
+doc = {"v": 1, "list": open(sys.argv[1]).read(),
+       "sig": base64.b64encode(open(sys.argv[2], "rb").read()).decode(), "key": sys.argv[3]}
+print(json.dumps(doc, indent=1))
+PY
+		chmod 0644 "$SIGNED"
+		echo "signed: $SIGNED (commit and push it: it's also read from GitHub)"
+		;;
+	publish)
+		[[ -f $SIGNED ]] || die "nothing signed yet: anoncat-addresses sign"
+		for d in "$DATA/public" "$DATA/cc/public"; do
+			[[ -d $(dirname "$d") ]] || continue
+			install -d -m 0700 -o anoncat -g anoncat "$d"
+			install -m 0600 -o anoncat -g anoncat "$SIGNED" "$d/addresses.json"
+		done
+		SSH="ssh -F /dev/null -i $VPS_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$VPS_KNOWN -o HostKeyAlias=89.124.252.184"
+		$SSH op@10.78.0.1 'cat > /tmp/anoncat-addresses.json && sudo sh -c "for d in /Drives/server/data/public /Drives/server/data/cc/public; do install -d -m 0700 -o anoncat -g anoncat \$d; install -m 0600 -o anoncat -g anoncat /tmp/anoncat-addresses.json \$d/addresses.json; done; rm -f /tmp/anoncat-addresses.json"' < "$SIGNED"
+		echo "published here and on the VPS; check: curl -s https://anoncat.cc/.well-known/anoncat/addresses.json"
+		;;
+	*) sed -n '2,22p' "$0"; exit 2 ;;
+esac
