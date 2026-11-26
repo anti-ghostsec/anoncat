@@ -22,6 +22,8 @@ SECRET=$DATA/secrets/turn
 CONFS=("$DATA/anoncat.toml" "$DATA/cc/anoncat.toml")
 NAMES=(anoncat.gleeze.com anoncat.cc)
 UNITS=(anoncat.service anoncat-cc.service)
+# anoncat.cc's sandbox hides $DATA/secrets, so it gets its own copy.
+SECRETS=("$SECRET" "$DATA/cc/turn-secret")
 PORT=3478
 MIN=49152
 MAX=49351
@@ -40,6 +42,10 @@ if [ ! -s "$SECRET" ]; then
 	head -c 32 /dev/urandom | base64 | tr -d '/+=\n' > "$SECRET"
 	chown anoncat:anoncat "$SECRET"
 	chmod 600 "$SECRET"
+fi
+
+if [ -d "$DATA/cc" ] && ! cmp -s "$SECRET" "${SECRETS[1]}"; then
+	install -m 600 -o anoncat -g anoncat "$SECRET" "${SECRETS[1]}"
 fi
 
 # coturn reads its own copy: anoncat's secrets stay anoncat's.
@@ -131,7 +137,7 @@ changed=()
 for i in "${!CONFS[@]}"; do
 	conf=${CONFS[$i]} name=${NAMES[$i]}
 	[ -f "$conf" ] || continue
-	python3 -I - "$conf" "$name" "$PORT" "$SECRET" <<'PY'
+	python3 -I - "$conf" "$name" "$PORT" "${SECRETS[$i]}" <<'PY'
 import re, sys
 conf, name, port, secret = sys.argv[1:]
 text = open(conf).read()
