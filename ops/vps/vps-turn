@@ -11,7 +11,8 @@
 # - It only relays UDP, and never to private, loopback or tunnel addresses,
 #   so nobody can use it to reach the home tunnel or anything on this host.
 # - It keeps no log of who called whom: its log goes to /dev/null.
-# - At most 100 simultaneous relays (~50 calls), 10 per login.
+# - At most 400 open relay connections, 40 per login (one call can use
+#   several: UDP and TCP, IPv4 and IPv6, retries).
 #
 # Safe to run again: it keeps the secret, and rewrites the config, firewall
 # rules and both servers' TURN settings.
@@ -72,8 +73,8 @@ install -d -m 750 -o root -g turnserver /etc/coturn
 	no-multicast-peers
 	no-software-attribute
 	stale-nonce=600
-	user-quota=10
-	total-quota=100
+	user-quota=40
+	total-quota=400
 	max-bps=3000000
 	simple-log
 	log-file=/dev/null
