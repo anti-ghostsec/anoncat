@@ -69,6 +69,7 @@ install -d -m 750 -o root -g turnserver /etc/coturn
 	user-quota=10
 	total-quota=100
 	max-bps=3000000
+	simple-log
 	log-file=/dev/null
 	no-stdout-log
 	# Never relay to anything that isn't the public internet.
@@ -118,7 +119,7 @@ rule_udp="		iifname \"eth0\" udp dport { $PORT, $MIN-$MAX } accept"
 if ! grep -q "dport $PORT accept" /etc/nftables.conf; then
 	awk -v a="$rule_tcp" -v b="$rule_udp" '
 		{ print }
-		/iifname "eth0" tcp dport \{ 443, 8448 \} accept/ { print a; print b; done = 1 }
+		/iifname ("eth0"|\$public) tcp dport \{ 443, 8448 \} accept/ { print a; print b; done = 1 }
 		END { if (!done) exit 3 }' /etc/nftables.conf > /etc/nftables.conf.new
 	nft -c -f /etc/nftables.conf.new
 	mv /etc/nftables.conf.new /etc/nftables.conf
@@ -126,6 +127,7 @@ if ! grep -q "dport $PORT accept" /etc/nftables.conf; then
 fi
 
 # Both servers hand out logins for it, each under its own name.
+changed=()
 for i in "${!CONFS[@]}"; do
 	conf=${CONFS[$i]} name=${NAMES[$i]}
 	[ -f "$conf" ] || continue
@@ -133,8 +135,9 @@ for i in "${!CONFS[@]}"; do
 import re, sys
 conf, name, port, secret = sys.argv[1:]
 text = open(conf).read()
+# Our own block from an earlier run, with its blank line, then any other.
+text = re.sub(r"# Calls: TURN relay \(vps-turn\)\.\n(?:turn_\w+ = .*\n)*\n?", "", text)
 text = re.sub(r"(?m)^\s*turn_(uris|secret|secret_file|ttl)\s*=.*\n", "", text)
-text = text.replace("\n# Calls: TURN relay (vps-turn).\n", "\n")
 block = (
     "\n# Calls: TURN relay (vps-turn).\n"
     f'turn_uris = ["turn:{name}:{port}?transport=udp", "turn:{name}:{port}?transport=tcp"]\n'
@@ -146,15 +149,20 @@ m = re.search(r"(?m)^\[global\.", text)
 text = text[:m.start()] + block.lstrip("\n") + "\n" + text[m.start():] if m else text.rstrip("\n") + "\n" + block
 open(conf + ".new", "w").write(text)
 PY
+	if cmp -s "$conf" "$conf.new"; then
+		rm -f "$conf.new"
+		continue
+	fi
 	chown --reference="$conf" "$conf.new"
 	chmod --reference="$conf" "$conf.new"
 	mv "$conf.new" "$conf"
+	changed+=("${UNITS[$i]}")
 done
 
 systemctl daemon-reload
 systemctl enable -q coturn.service
 systemctl restart coturn.service
-for unit in "${UNITS[@]}"; do
+for unit in "${changed[@]}"; do
 	systemctl is-active -q "$unit" && systemctl restart "$unit"
 done
 systemctl is-active coturn.service
