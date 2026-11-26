@@ -1,0 +1,161 @@
+#!/bin/bash
+# vps-turn: a TURN relay for voice and video calls, on the VPS.
+#
+#     sudo stage/ops/vps/vps-turn
+#
+# Calls go through the relay instead of straight between the two people, so
+# neither sees the other's address. anoncat hands out short-lived logins for
+# it (turn_secret_file); there are no fixed accounts.
+#
+# Locked down:
+# - It only relays UDP, and never to private, loopback or tunnel addresses,
+#   so nobody can use it to reach the home tunnel or anything on this host.
+# - It keeps no log of who called whom: its log goes to /dev/null.
+# - At most 100 simultaneous relays (~50 calls), 10 per login.
+#
+# Safe to run again: it keeps the secret, and rewrites the config, firewall
+# rules and both servers' TURN settings.
+set -euo pipefail
+
+DATA=/Drives/server/data
+SECRET=$DATA/secrets/turn
+CONFS=("$DATA/anoncat.toml" "$DATA/cc/anoncat.toml")
+NAMES=(anoncat.gleeze.com anoncat.cc)
+UNITS=(anoncat.service anoncat-cc.service)
+PORT=3478
+MIN=49152
+MAX=49351
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+
+command -v turnserver >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q coturn
+
+# The public addresses on eth0: the relay must announce the real one.
+v4=$(ip -4 -o addr show dev eth0 scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+v6=$(ip -6 -o addr show dev eth0 scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+[ -n "$v4" ] || { echo "no IPv4 address on eth0" >&2; exit 1; }
+
+if [ ! -s "$SECRET" ]; then
+	umask 077
+	head -c 32 /dev/urandom | base64 | tr -d '/+=\n' > "$SECRET"
+	chown anoncat:anoncat "$SECRET"
+	chmod 600 "$SECRET"
+fi
+
+# coturn reads its own copy: anoncat's secrets stay anoncat's.
+install -d -m 750 -o root -g turnserver /etc/coturn
+{
+	echo "# Written by vps-turn. Edit that script, not this file."
+	echo "listening-port=$PORT"
+	echo "listening-ip=$v4"
+	[ -n "$v6" ] && echo "listening-ip=$v6"
+	echo "relay-ip=$v4"
+	[ -n "$v6" ] && echo "relay-ip=$v6"
+	echo "external-ip=$v4"
+	echo "min-port=$MIN"
+	echo "max-port=$MAX"
+	echo "realm=${NAMES[0]}"
+	echo "use-auth-secret"
+	echo "static-auth-secret=$(cat "$SECRET")"
+	cat <<-'EOF'
+	fingerprint
+	no-tls
+	no-dtls
+	no-tcp-relay
+	no-cli
+	no-multicast-peers
+	no-software-attribute
+	stale-nonce=600
+	user-quota=10
+	total-quota=100
+	max-bps=3000000
+	log-file=/dev/null
+	no-stdout-log
+	# Never relay to anything that isn't the public internet.
+	denied-peer-ip=0.0.0.0-0.255.255.255
+	denied-peer-ip=10.0.0.0-10.255.255.255
+	denied-peer-ip=100.64.0.0-100.127.255.255
+	denied-peer-ip=127.0.0.0-127.255.255.255
+	denied-peer-ip=169.254.0.0-169.254.255.255
+	denied-peer-ip=172.16.0.0-172.31.255.255
+	denied-peer-ip=192.0.0.0-192.0.0.255
+	denied-peer-ip=192.0.2.0-192.0.2.255
+	denied-peer-ip=192.88.99.0-192.88.99.255
+	denied-peer-ip=192.168.0.0-192.168.255.255
+	denied-peer-ip=198.18.0.0-198.19.255.255
+	denied-peer-ip=198.51.100.0-198.51.100.255
+	denied-peer-ip=203.0.113.0-203.0.113.255
+	denied-peer-ip=224.0.0.0-255.255.255.255
+	denied-peer-ip=::-::ffff
+	denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+	denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+	denied-peer-ip=100::-100::ffff:ffff:ffff:ffff
+	denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+	denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+	denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+	denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+	EOF
+} > /etc/coturn/turnserver.conf.new
+chown root:turnserver /etc/coturn/turnserver.conf.new
+chmod 640 /etc/coturn/turnserver.conf.new
+mv /etc/coturn/turnserver.conf.new /etc/coturn/turnserver.conf
+
+# Debian's unit reads /etc/turnserver.conf; point it at ours.
+install -d /etc/systemd/system/coturn.service.d
+cat > /etc/systemd/system/coturn.service.d/anoncat.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/turnserver -c /etc/coturn/turnserver.conf --pidfile=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+EOF
+
+# Firewall: the TURN port and the relay ports, on eth0 only.
+rule_tcp="		iifname \"eth0\" tcp dport $PORT accept"
+rule_udp="		iifname \"eth0\" udp dport { $PORT, $MIN-$MAX } accept"
+if ! grep -q "dport $PORT accept" /etc/nftables.conf; then
+	awk -v a="$rule_tcp" -v b="$rule_udp" '
+		{ print }
+		/iifname "eth0" tcp dport \{ 443, 8448 \} accept/ { print a; print b; done = 1 }
+		END { if (!done) exit 3 }' /etc/nftables.conf > /etc/nftables.conf.new
+	nft -c -f /etc/nftables.conf.new
+	mv /etc/nftables.conf.new /etc/nftables.conf
+	nft -f /etc/nftables.conf
+fi
+
+# Both servers hand out logins for it, each under its own name.
+for i in "${!CONFS[@]}"; do
+	conf=${CONFS[$i]} name=${NAMES[$i]}
+	[ -f "$conf" ] || continue
+	python3 -I - "$conf" "$name" "$PORT" "$SECRET" <<'PY'
+import re, sys
+conf, name, port, secret = sys.argv[1:]
+text = open(conf).read()
+text = re.sub(r"(?m)^\s*turn_(uris|secret|secret_file|ttl)\s*=.*\n", "", text)
+text = text.replace("\n# Calls: TURN relay (vps-turn).\n", "\n")
+block = (
+    "\n# Calls: TURN relay (vps-turn).\n"
+    f'turn_uris = ["turn:{name}:{port}?transport=udp", "turn:{name}:{port}?transport=tcp"]\n'
+    f'turn_secret_file = "{secret}"\n'
+    "turn_ttl = 86400\n"
+)
+# Into [global], before the first sub-table.
+m = re.search(r"(?m)^\[global\.", text)
+text = text[:m.start()] + block.lstrip("\n") + "\n" + text[m.start():] if m else text.rstrip("\n") + "\n" + block
+open(conf + ".new", "w").write(text)
+PY
+	chown --reference="$conf" "$conf.new"
+	chmod --reference="$conf" "$conf.new"
+	mv "$conf.new" "$conf"
+done
+
+systemctl daemon-reload
+systemctl enable -q coturn.service
+systemctl restart coturn.service
+for unit in "${UNITS[@]}"; do
+	systemctl is-active -q "$unit" && systemctl restart "$unit"
+done
+systemctl is-active coturn.service
+echo "TURN relay on port $PORT (relay ports $MIN-$MAX)"
