@@ -138,6 +138,18 @@ fn spool_dir_of(config: &tuwunel_core::Config) -> PathBuf {
 }
 
 impl Spool {
+	/// A spool at `path`, for tests elsewhere in the media service.
+	#[cfg(test)]
+	pub(super) async fn at(path: PathBuf) -> Self {
+		let file = File::options()
+			.write(true)
+			.create_new(true)
+			.open(&path)
+			.await
+			.unwrap();
+		Self { file, path, len: 0, hash: Sha256::new(), head: Vec::new() }
+	}
+
 	pub async fn write(&mut self, data: &[u8]) -> Result {
 		if self.head.len() < HEAD {
 			let take = data.len().min(HEAD - self.head.len());

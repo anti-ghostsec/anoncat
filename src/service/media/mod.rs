@@ -1,3 +1,4 @@
+mod arrive;
 mod cached;
 mod data;
 pub(super) mod migrations;
@@ -86,6 +87,10 @@ pub struct Fetched {
 	/// Private to the crate so nobody outside it can pair an answer with bytes
 	/// it was not walked from, which would defeat the gate reading it.
 	pub(crate) animates: Option<bool>,
+	/// The file was too big to hold, so it went to disk and was stored, and
+	/// `media` holds none of it: it is served from storage
+	/// ([`Service::get_piece`]).
+	pub(crate) on_disk: bool,
 }
 
 /// One row of a user's uploaded media, holding only the fields tuwunel can
@@ -788,9 +793,20 @@ impl Service {
 			return self.get(mxc, None).await;
 		}
 
-		self.fetch_remote_content(mxc, None, timeout_ms)
-			.map_ok(|fetched| fetched.media)
-			.await
+		let fetched = self
+			.fetch_remote_content(mxc, None, timeout_ms)
+			.await?;
+		drop(lock);
+
+		if !fetched.on_disk {
+			return Ok(fetched.media);
+		}
+
+		// Too big to hold: it was stored, and is streamed from there.
+		match self.get_piece(mxc).await {
+			| Some(media) => Ok(media),
+			| None => Err!(Request(TooLarge("This file is too big to load here."))),
+		}
 	}
 
 	/// Get file from local storage while waiting up to a timeout_ms if it is
@@ -850,20 +866,34 @@ impl Service {
 		};
 
 		let path = self.get_media_name_sha256(&key);
+		// Never a big file whole into memory: downloads of those are streamed
+		// from storage (see `range`), and nothing else needs them whole.
+		let max = u64::try_from(self.spool_over()).unwrap_or(u64::MAX);
 		let fetch = self
 			.storage_providers()
 			.stream()
 			.filter_map(async |provider| {
+				if let Ok(meta) = provider.head(path.as_str()).await
+					&& meta.size > max
+				{
+					return Some(Err(meta.size));
+				}
 				provider
 					.get(path.as_str())
 					.await
 					.log_debug_err()
 					.ok()
+					.map(Ok)
 			});
 
 		pin_mut!(fetch);
-		let Some(bytes) = fetch.next().await else {
-			return Err!(Request(NotFound("Media not found.")));
+		let bytes = match fetch.next().await {
+			| Some(Ok(bytes)) => bytes,
+			| Some(Err(size)) => {
+				let mib = size >> 20;
+				return Err!(Request(TooLarge("This file ({mib} MiB) is too big to load here.")));
+			},
+			| None => return Err!(Request(NotFound("Media not found."))),
 		};
 
 		Ok(Media {

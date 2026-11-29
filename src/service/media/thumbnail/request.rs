@@ -104,6 +104,11 @@ impl super::super::Service {
 					.await?,
 		};
 
+		// a file too big to hold went to disk: no picture is made from it
+		if fetched.on_disk {
+			return Err!(Request(NotFound("No thumbnail for a file this big.")));
+		}
+
 		// a peer may ignore the parameter and this answers the caller directly,
 		// so the variant is repaired before it leaves rather than one request on
 		if animate.accepts_fetched(&fetched) {

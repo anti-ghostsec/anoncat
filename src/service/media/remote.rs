@@ -18,10 +18,18 @@ use tuwunel_core::{
 };
 use url::Url;
 
-use super::{Animate, Dim, Fetched, Media, preview::Agent, thumbnail::sequence};
+use super::{
+	Animate, Dim, Fetched, Media,
+	arrive::{Arrived, Streamed},
+	preview::Agent,
+	thumbnail::sequence,
+};
 use crate::{
 	client::read_response_capped,
-	federation::scheme::{FedAuth, FedPath},
+	federation::{
+		MediaResponse,
+		scheme::{FedAuth, FedPath},
+	},
 };
 
 /// Which client fetches a media location, and as whom.
@@ -160,9 +168,19 @@ async fn fetch_content_authenticated(
 		timeout_ms,
 	};
 
-	let Response { content, .. } = self
-		.federation_request(mxc, server, request)
-		.await?;
+	let content = match self
+		.federation_media_request(mxc, server, request)
+		.await?
+	{
+		| MediaResponse::Decoded(Response { content, .. }) => content,
+		| MediaResponse::Streaming(response) => {
+			let limit = self.fetch_limit();
+			return match self.arrive_multipart(response, limit).await? {
+				| Streamed::File(arrived) => self.store_arrived(mxc, arrived).await,
+				| Streamed::Location(location) => self.handle_location(mxc, &location).await,
+			};
+		},
+	};
 
 	match content {
 		| FileOrLocation::File(content) => self.handle_content_file(mxc, content).await,
@@ -226,9 +244,18 @@ async fn fetch_content_unauthenticated(
 
 	let Response {
 		file, content_type, content_disposition, ..
-	} = self
-		.federation_request(mxc, server, request)
-		.await?;
+	} = match self
+		.federation_media_request(mxc, server, request)
+		.await?
+	{
+		| MediaResponse::Decoded(response) => response,
+		| MediaResponse::Streaming(response) => {
+			let arrived = self
+				.arrive_plain(response, self.fetch_limit())
+				.await?;
+			return self.store_arrived(mxc, arrived).await;
+		},
+	};
 
 	let content = Content { file, content_type, content_disposition };
 
@@ -261,7 +288,7 @@ async fn handle_thumbnail_file(
 	let animates = Some(walk.animates());
 	let media = fetched_media(content, content_disposition);
 
-	Ok(Fetched { media, animates })
+	Ok(Fetched { media, animates, on_disk: false })
 }
 
 #[implement(super::Service)]
@@ -295,7 +322,7 @@ async fn handle_content_file(&self, mxc: &Mxc<'_>, content: Content) -> Result<F
 
 	let media = fetched_media(content, content_disposition);
 
-	Ok(Fetched { media, animates })
+	Ok(Fetched { media, animates, on_disk: false })
 }
 
 #[implement(super::Service)]
@@ -313,7 +340,7 @@ async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Fetched
 
 	// nothing files a redirected object, so no walk of it has happened and the
 	// one caller that asks pays for its own
-	Ok(Fetched { media, animates: None })
+	Ok(Fetched { media, animates: None, on_disk: false })
 }
 
 /// Assembles what a peer answered into media under the disposition it was
@@ -429,6 +456,72 @@ where
 		.map_err(|error| handle_federation_error(mxc, server, error))
 }
 
+/// A file download from the origin server: small files decoded, big ones
+/// handed back unread to be written to disk (see [`super::arrive`]).
+#[implement(super::Service)]
+async fn federation_media_request<Request>(
+	&self,
+	mxc: &Mxc<'_>,
+	server: Option<&ServerName>,
+	request: Request,
+) -> Result<MediaResponse<Request::IncomingResponse>>
+where
+	Request: OutgoingRequest + Send + Debug,
+	Request::Authentication: FedAuth,
+	Request::PathBuilder: FedPath,
+{
+	let in_memory = u64::try_from(self.spool_over()).unwrap_or(u64::MAX);
+
+	// query-depth firewall
+	let fetch = Box::pin(self.services.federation.execute_media(
+		server.unwrap_or(mxc.server_name),
+		request,
+		in_memory,
+	));
+
+	fetch
+		.await
+		.map_err(|error| handle_federation_error(mxc, server, error))
+}
+
+#[implement(super::Service)]
+fn fetch_limit(&self) -> u64 {
+	u64::try_from(self.services.server.config.media_fetch_limit()).unwrap_or(u64::MAX)
+}
+
+/// Stores a big file that arrived on disk, streamed to the providers. It is
+/// too big for the video worker, so like a big upload it is stored as it is,
+/// checked against known bad files by its SHA-256, and served from storage
+/// (see [`super::range`]) rather than from memory.
+#[implement(super::Service)]
+async fn store_arrived(&self, mxc: &Mxc<'_>, arrived: Arrived) -> Result<Fetched> {
+	let Arrived { file, content_type, content_disposition } = arrived;
+
+	if let Some(why) = self.services.moderation.known_bad_hash(file.sha256) {
+		return Ok(self.refuse_bad(mxc, &why).await);
+	}
+
+	let content_disposition =
+		make_content_disposition(content_disposition.as_ref(), content_type.as_deref(), None);
+
+	self.create_spooled(mxc, None, Some(&content_disposition), content_type.as_deref(), &file)
+		.await?;
+
+	self.services.moderation.notify_fetched(
+		&mxc.to_string(),
+		content_type.as_deref(),
+		usize::try_from(file.len).unwrap_or(usize::MAX),
+	);
+
+	let media = Media {
+		content: Vec::new(),
+		content_type,
+		content_disposition: Some(content_disposition),
+	};
+
+	Ok(Fetched { media, animates: None, on_disk: true })
+}
+
 // Handles and adjusts the error for the caller to determine if they should
 // request the fallback endpoint or give up.
 fn handle_federation_error(mxc: &Mxc<'_>, server: Option<&ServerName>, error: Error) -> Error {
@@ -485,6 +578,10 @@ pub async fn fetch_remote_thumbnail_legacy(
 				self.fetch_thumbnail_unauthenticated(mxc, None, timeout_ms, &dim, animate)
 					.await?,
 		};
+
+		if fetched.on_disk {
+			return Err!(Request(NotFound("No thumbnail for a file this big.")));
+		}
 
 		if animate.accepts_fetched(&fetched) {
 			return Ok(fetched.media);
@@ -610,9 +707,15 @@ fn check_legacy_freeze(&self) -> Result {
 #[implement(super::Service)]
 async fn refuse_known_bad(&self, mxc: &Mxc<'_>, file: &[u8]) -> Option<Fetched> {
 	let why = self.services.moderation.known_bad(file).await?;
+	Some(self.refuse_bad(mxc, &why).await)
+}
+
+/// A stand-in for a known bad file, which is reported and not stored.
+#[implement(super::Service)]
+async fn refuse_bad(&self, mxc: &Mxc<'_>, why: &str) -> Fetched {
 	self.services
 		.moderation
-		.bad_file_found(&mxc.to_string(), &why, "Fetched from another server")
+		.bad_file_found(&mxc.to_string(), why, "Fetched from another server")
 		.await;
 
 	let choice = self
@@ -621,5 +724,9 @@ async fn refuse_known_bad(&self, mxc: &Mxc<'_>, file: &[u8]) -> Option<Fetched> 
 		.stand_in_image()
 		.unwrap_or_else(|| "orange".into());
 
-	Some(Fetched { media: self.stand_in_picture(&choice), animates: Some(false) })
+	Fetched {
+		media: self.stand_in_picture(&choice),
+		animates: Some(false),
+		on_disk: false,
+	}
 }

@@ -36,7 +36,12 @@ pub(crate) async fn get_content_route(
 		content_disposition,
 	} = match services.media.swapped_for_federation(&mxc) {
 		| Some(stand_in) => stand_in,
-		| None => services.media.get(&mxc, None).await?,
+		// A big file is left out here and streamed from storage as the
+		// answer goes out (see the router's range layer).
+		| None => match services.media.get_piece(&mxc).await {
+			| Some(piece) => piece,
+			| None => services.media.get(&mxc, None).await?,
+		},
 	};
 
 	let content_disposition =

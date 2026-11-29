@@ -89,7 +89,13 @@ impl Server {
 		log: Logging,
 		metrics: Arc<Metrics>,
 	) -> Self {
-		let big_bodies = MemoryBudget::new(config.big_body_memory, config.media_fetch_limit());
+		// Bigger files go to disk as they arrive (the media service's spool),
+		// so one owner never holds more than this in memory.
+		let in_memory = config
+			.media_video_thumbnail_max_size
+			.max(32 * 1024 * 1024)
+			.min(config.media_fetch_limit());
+		let big_bodies = MemoryBudget::new(config.big_body_memory, in_memory);
 
 		Self {
 			big_bodies,

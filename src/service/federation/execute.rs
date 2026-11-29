@@ -52,6 +52,102 @@ where
 	self.execute_on(client, dest, request).await
 }
 
+/// A peer's answer to a file download.
+pub enum MediaResponse<R> {
+	/// A small file, read and decoded as usual.
+	Decoded(R),
+	/// A big file (or one whose size the peer didn't say), with its body not
+	/// yet read, so the caller can write it to disk as it arrives instead of
+	/// holding it in memory.
+	Streaming(Response),
+}
+
+/// Sends a file download with the standard federation client. A successful
+/// answer over `in_memory` bytes, or of unknown size, comes back unread
+/// (see [`MediaResponse`]); anything else as from [`Service::execute`].
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, name = "media", level = "debug")]
+pub async fn execute_media<T>(
+	&self,
+	dest: &ServerName,
+	request: T,
+	in_memory: u64,
+) -> Result<MediaResponse<T::IncomingResponse>>
+where
+	T: OutgoingRequest + Debug + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	let client = &self.services.client.federation;
+	let result = self
+		.execute_media_uncounted::<T>(client, dest, request, in_memory)
+		.await;
+
+	match &result {
+		| Ok(_) => self.record_success(dest).await,
+		| Err(error) =>
+			if let Some(class) = classify_error(error) {
+				self.record_failure(dest, class);
+			},
+	}
+
+	result
+}
+
+#[implement(super::Service)]
+async fn execute_media_uncounted<T>(
+	&self,
+	client: &Federation,
+	dest: &ServerName,
+	request: T,
+	in_memory: u64,
+) -> Result<MediaResponse<T::IncomingResponse>>
+where
+	T: OutgoingRequest + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	self.validate_request_destination(dest)?;
+	let actual = self
+		.services
+		.resolver
+		.get_actual_dest(dest)
+		.await?;
+	let request = self.prepare(&actual, dest, request)?;
+	let url = request.url().clone();
+	let method = request.method().clone();
+	let limit = self.services.server.config.media_fetch_limit();
+
+	debug!(?method, ?url, "Sending media request");
+	let response = match client.for_srv(actual.srv).execute(request).await {
+		| Ok(response) => response,
+		| Err(error) =>
+			return Err(self
+				.handle_error(dest, &actual, &method, &url, error)
+				.expect_err("always returns error")),
+	};
+
+	let big = response
+		.content_length()
+		.is_none_or(|len| len > in_memory);
+	if response.status().is_success() && big {
+		if let Some(len) = response.content_length()
+			&& len > u64::try_from(limit).unwrap_or(u64::MAX)
+		{
+			return Err!(BadServerResponse(
+				"Response body length {len} exceeds the {limit} byte limit"
+			));
+		}
+
+		return Ok(MediaResponse::Streaming(response));
+	}
+
+	handle_response::<T>(&actual, dest, &method, &url, response, limit)
+		.await
+		.map(MediaResponse::Decoded)
+		.inspect_err(|error| self.evict_misrouted(dest, &actual, error))
+}
+
 /// Sends a bounded, backoff-aware client key lookup over federation.
 ///
 /// `/keys/query` and `/keys/claim` requests skip servers already in backoff and

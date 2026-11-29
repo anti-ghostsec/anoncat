@@ -74,7 +74,10 @@ impl Service {
 				continue;
 			};
 			let total = meta.size;
-			let Some(spec) = &spec else {
+			// A range not answered here (several at once, say) gets the whole
+			// file, which for a big one is streamed too.
+			let range = spec.as_deref().and_then(|spec| parse(spec, total));
+			let Some(range) = range else {
 				if total <= STREAM_OVER {
 					return None;
 				}
@@ -91,7 +94,7 @@ impl Service {
 
 				return Some(Media { content: Vec::new(), content_type, content_disposition });
 			};
-			let (content, answer) = match parse(spec, total)? {
+			let (content, answer) = match range {
 				| Ok((start, end)) => {
 					let end = end.min(start.saturating_add(MAX_PIECE - 1));
 					let bytes = provider
