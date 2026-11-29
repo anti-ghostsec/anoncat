@@ -1,0 +1,17 @@
+# linkguard: refuses messages with links to IP loggers (see src/lib.rs).
+enabled = true
+description = "Refuses messages linking to IP loggers, which would reveal the address of anyone who opens them."
+# Checks this server's users' messages, room names and topics before they're sent.
+check_events = true
+# If the plugin fails, messages still go through.
+check_fail_closed = false
+send_messages = false
+events = []
+
+[config]
+# The built-in list of IP-logger services.
+known = true
+# More addresses to refuse; each covers its subdomains.
+domains = []
+# Addresses never refused.
+allow = []
