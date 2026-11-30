@@ -99,9 +99,27 @@ impl super::super::Service {
 			| true =>
 				self.fetch_remote_content(mxc, None, timeout_ms)
 					.await?,
-			| false =>
-				self.fetch_remote_thumbnail(mxc, None, timeout_ms, &normalized, animate)
-					.await?,
+			| false => match self
+				.fetch_remote_thumbnail(mxc, None, timeout_ms, &normalized, animate)
+				.await
+			{
+				| Ok(fetched) => fetched,
+				// The peer makes no thumbnails of this file (Synapse with
+				// dynamic thumbnails off, or a file it stored without a picture
+				// type): the original is fetched and the thumbnail made here.
+				| Err(error) => {
+					let original = self
+						.fetch_remote_content(mxc, None, timeout_ms)
+						.await
+						.map_err(|_| error)?;
+					drop(lock);
+					if original.on_disk {
+						return Err!(Request(NotFound("No thumbnail for a file this big.")));
+					}
+
+					return self.get_thumbnail(mxc, dim, animate, None).await;
+				},
+			},
 		};
 
 		// a file too big to hold went to disk: no picture is made from it
