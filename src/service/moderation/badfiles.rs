@@ -60,7 +60,7 @@ pub struct BadFile {
 	pub hash: String,
 	pub note: String,
 	pub added_ts: u64,
-	/// "swap", "import" or "admin".
+	/// "swap", "import", "admin" or "arachnid".
 	pub source: String,
 }
 
@@ -204,12 +204,15 @@ pub fn known_bad_hash(&self, sha256: [u8; 32]) -> Option<String> {
 	self.bad_match(&Fingerprint { sha256, pdq: None })
 }
 
-/// Whether these bytes are a known bad file; cheap when the list is empty.
-/// A video's frames are only taken when the list has PDQ hashes to compare
-/// them with.
+/// Whether these bytes are a known bad file: on the list here, or, when
+/// Arachnid Shield is set up, known to it (by PDQ hash only; see `shield`).
+/// Cheap when the list is empty and Shield isn't set up. A video's frames
+/// are only taken when there's something to compare them with. What Shield
+/// knows is added to the list, so it's refused here without asking again.
 #[implement(Service)]
 pub async fn known_bad(&self, bytes: &[u8]) -> Option<String> {
-	if self.bad_file_count() == 0 {
+	let shield = self.shield_enabled();
+	if self.bad_file_count() == 0 && !shield {
 		return None;
 	}
 
@@ -223,7 +226,12 @@ pub async fn known_bad(&self, bytes: &[u8]) -> Option<String> {
 	if let Some(why) = self.bad_match(&print) {
 		return Some(why);
 	}
-	if print.pdq.is_some() || !self.has_pdq() {
+	if let Some(pdq) = print.pdq {
+		let why = if shield { self.shield_match(&[pdq]).await } else { None }?;
+		self.add_bad_file(&print, &why, "arachnid");
+		return Some(why);
+	}
+	if !self.has_pdq() && !shield {
 		return None;
 	}
 
@@ -233,7 +241,13 @@ pub async fn known_bad(&self, bytes: &[u8]) -> Option<String> {
 		.video_frame_prints(bytes)
 		.await;
 
-	self.bad_frames_match(&frames)
+	if let Some(why) = self.bad_frames_match(&frames) {
+		return Some(why);
+	}
+	let why = if shield { self.shield_match(&frames).await } else { None }?;
+	self.add_bad_file(&print, &why, "arachnid");
+	self.add_bad_frames(&frames, &why, "arachnid");
+	Some(why)
 }
 
 /// Whether the list has any PDQ hashes, of pictures or of video frames.

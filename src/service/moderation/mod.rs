@@ -25,6 +25,7 @@ mod notes;
 mod stand_in;
 mod room_check;
 mod reachable;
+mod shield;
 mod storage;
 mod user_reports;
 mod venice;
