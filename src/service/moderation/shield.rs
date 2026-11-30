@@ -64,11 +64,20 @@ fn shield_login(&self) -> Option<(String, String)> {
 #[must_use]
 pub fn shield_enabled(&self) -> bool { self.shield_login().is_some() }
 
+/// What Shield knows a file to be.
+pub(super) enum ShieldMatch {
+	/// Child sexual abuse material: refused or swapped at once.
+	Csam(String),
+	/// Anything else Shield lists, such as "harmful-abusive-material":
+	/// reported for the admin to judge, not blocked.
+	Other(String),
+}
+
 /// What Shield says these PDQ hashes are, if any is known: a picture's one
 /// hash, or a video's frames (a single known frame is enough, as Shield
-/// itself judges videos).
+/// itself judges videos; csam wins over anything else).
 #[implement(Service)]
-pub async fn shield_match(&self, hashes: &[([u8; 32], u8)]) -> Option<String> {
+pub(super) async fn shield_match(&self, hashes: &[([u8; 32], u8)]) -> Option<ShieldMatch> {
 	let (user, pass) = self.shield_login()?;
 	let b64 = base64::engine::general_purpose::STANDARD;
 	let hashes: Vec<String> = hashes
@@ -114,5 +123,40 @@ pub async fn shield_match(&self, hashes: &[([u8; 32], u8)]) -> Option<String> {
 		.filter_map(|m| m.classification)
 		.filter(|c| c != "no-known-match")
 		.max_by_key(|c| c == "csam")
-		.map(|c| format!("Arachnid Shield: {c}"))
+		.map(|c| {
+			let why = format!("Arachnid Shield: {c}");
+			if c == "csam" { ShieldMatch::Csam(why) } else { ShieldMatch::Other(why) }
+		})
+}
+
+/// Shield listed a file as something other than csam: it's kept and
+/// shown as usual, and reported for the admin to look at and swap if it
+/// should go.
+#[implement(Service)]
+pub(super) async fn shield_flagged(&self, at: &Arrival<'_>, why: &str) {
+	let mut report = self.upload_report(at.from, at.origin);
+	report.mxc = Some(at.mxc.to_owned());
+	report.category = "Arachnid Shield".into();
+	report.severity = "high".into();
+	report.reason = format!(
+		"{why}. Not blocked: Shield lists it as harmful or abusive but not as child sexual abuse \
+		 material. Look at it and swap it if it should go."
+	);
+	report.suggested = "review".into();
+	report.source = "arachnid".into();
+	self.save_report(&report);
+
+	self.services
+		.admin
+		.notify_loud(&format!("Arachnid Shield flagged a file from {} ({why}). See Reports.", at.from))
+		.await;
+}
+
+/// Where a file being checked came from, for a report if Shield flags it.
+pub struct Arrival<'a> {
+	pub mxc: &'a str,
+	/// Who uploaded it, or the server it came from.
+	pub from: &'a str,
+	/// "Checked on upload", "Fetched from another server".
+	pub origin: &'a str,
 }

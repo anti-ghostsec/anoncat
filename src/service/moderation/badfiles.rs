@@ -37,7 +37,10 @@ use tuwunel_core::{
 };
 use crate::media::{Fingerprint, pdq_distance};
 
-use super::Service;
+use super::{
+	Service,
+	shield::{Arrival, ShieldMatch},
+};
 
 const PREFIX: &[u8] = b"badfile:";
 /// Bits two PDQ hashes may differ by and still be the same picture: the
@@ -205,12 +208,14 @@ pub fn known_bad_hash(&self, sha256: [u8; 32]) -> Option<String> {
 }
 
 /// Whether these bytes are a known bad file: on the list here, or, when
-/// Arachnid Shield is set up, known to it (by PDQ hash only; see `shield`).
-/// Cheap when the list is empty and Shield isn't set up. A video's frames
-/// are only taken when there's something to compare them with. What Shield
-/// knows is added to the list, so it's refused here without asking again.
+/// Arachnid Shield is set up, known to it as csam (by PDQ hash only; see
+/// `shield`). Cheap when the list is empty and Shield isn't set up. A
+/// video's frames are only taken when there's something to compare them
+/// with. What Shield knows as csam is added to the list, so it's refused
+/// here without asking again. Anything else Shield lists isn't blocked:
+/// it's reported, when `at` says where the file is.
 #[implement(Service)]
-pub async fn known_bad(&self, bytes: &[u8]) -> Option<String> {
+pub async fn known_bad(&self, bytes: &[u8], at: Option<Arrival<'_>>) -> Option<String> {
 	let shield = self.shield_enabled();
 	if self.bad_file_count() == 0 && !shield {
 		return None;
@@ -226,28 +231,42 @@ pub async fn known_bad(&self, bytes: &[u8]) -> Option<String> {
 	if let Some(why) = self.bad_match(&print) {
 		return Some(why);
 	}
-	if let Some(pdq) = print.pdq {
-		let why = if shield { self.shield_match(&[pdq]).await } else { None }?;
-		self.add_bad_file(&print, &why, "arachnid");
-		return Some(why);
-	}
-	if !self.has_pdq() && !shield {
+	let frames = match print.pdq {
+		| Some(pdq) => vec![pdq],
+		| None => {
+			if !self.has_pdq() && !shield {
+				return None;
+			}
+			let frames = self
+				.services
+				.media
+				.video_frame_prints(bytes)
+				.await;
+			if let Some(why) = self.bad_frames_match(&frames) {
+				return Some(why);
+			}
+			frames
+		},
+	};
+	if !shield {
 		return None;
 	}
 
-	let frames = self
-		.services
-		.media
-		.video_frame_prints(bytes)
-		.await;
-
-	if let Some(why) = self.bad_frames_match(&frames) {
-		return Some(why);
+	match self.shield_match(&frames).await? {
+		| ShieldMatch::Csam(why) => {
+			self.add_bad_file(&print, &why, "arachnid");
+			if print.pdq.is_none() {
+				self.add_bad_frames(&frames, &why, "arachnid");
+			}
+			Some(why)
+		},
+		| ShieldMatch::Other(why) => {
+			if let Some(at) = at {
+				self.shield_flagged(&at, &why).await;
+			}
+			None
+		},
 	}
-	let why = if shield { self.shield_match(&frames).await } else { None }?;
-	self.add_bad_file(&print, &why, "arachnid");
-	self.add_bad_frames(&frames, &why, "arachnid");
-	Some(why)
 }
 
 /// Whether the list has any PDQ hashes, of pictures or of video frames.
@@ -463,7 +482,13 @@ async fn bad_scan(&self) {
 		if let Ok(parts) = <ruma::Mxc<'_>>::try_from(mxc.as_str())
 			&& !media.is_swapped(&parts)
 			&& let Ok(file) = media.get_stored(&parts).await
-			&& let Some(why) = self.known_bad(&file.content).await
+			&& let Some(why) = self
+				.known_bad(&file.content, Some(Arrival {
+					mxc: &mxc,
+					from: &parts.server_name.to_string(),
+					origin: "Found by a scan of stored media",
+				}))
+				.await
 		{
 			self.bad_file_found(&mxc, &why, "Found by a scan of stored media")
 				.await;

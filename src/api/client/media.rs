@@ -25,6 +25,7 @@ use tuwunel_service::{
 		Animate, CACHE_CONTROL_IMMUTABLE, CACHE_CONTROL_NO_STORE, CORP_CROSS_ORIGIN, Dim, MXC_LENGTH,
 		Media, Upload,
 	},
+	moderation::Arrival,
 };
 
 use crate::Ruma;
@@ -80,9 +81,21 @@ pub(crate) async fn create_content_route(
 		.check_upload(user, filename)
 		.await?;
 
+	let ref mxc = Mxc {
+		server_name: services.globals.server_name(),
+		media_id: &utils::random_string(MXC_LENGTH),
+	};
+
 	let known_bad = match &body.spooled {
 		| Some(spooled) => services.moderation.known_bad_hash(spooled.sha256),
-		| None => services.moderation.known_bad(&body.file).await,
+		| None => {
+			let at = Arrival {
+				mxc: &mxc.to_string(),
+				from: user.as_str(),
+				origin: "Checked on upload",
+			};
+			services.moderation.known_bad(&body.file, Some(at)).await
+		},
 	};
 	if let Some(why) = known_bad {
 		services.moderation.bad_upload_refused(user, &why).await;
@@ -91,10 +104,6 @@ pub(crate) async fn create_content_route(
 
 	let content_type = body.content_type.as_deref();
 	let content_disposition = make_content_disposition(None, content_type, filename);
-	let ref mxc = Mxc {
-		server_name: services.globals.server_name(),
-		media_id: &utils::random_string(MXC_LENGTH),
-	};
 
 	let size = match &body.spooled {
 		| Some(spooled) => {
@@ -195,7 +204,14 @@ pub(crate) async fn create_content_async_route(
 
 	let known_bad = match &body.spooled {
 		| Some(spooled) => services.moderation.known_bad_hash(spooled.sha256),
-		| None => services.moderation.known_bad(&body.file).await,
+		| None => {
+			let at = Arrival {
+				mxc: &mxc.to_string(),
+				from: user.as_str(),
+				origin: "Checked on upload",
+			};
+			services.moderation.known_bad(&body.file, Some(at)).await
+		},
 	};
 	if let Some(why) = known_bad {
 		services.moderation.bad_upload_refused(user, &why).await;

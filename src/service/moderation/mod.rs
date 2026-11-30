@@ -64,6 +64,7 @@ pub use self::{
 	stand_in::{BUILT_IN as STAND_IN_BUILT_IN, StandIn},
 	storage::{IndexStatus, Uploader, piece_name},
 	reachable::Reachability,
+	shield::Arrival,
 	user_reports::Reported,
 	venice::{Model, Turn},
 };

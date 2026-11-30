@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
 	client::read_response_capped,
+	moderation::Arrival,
 	federation::{
 		MediaResponse,
 		scheme::{FedAuth, FedPath},
@@ -632,7 +633,14 @@ async fn fetch_content_legacy_held(
 		None,
 	);
 
-	if let Some(why) = self.services.moderation.known_bad(&response.file).await {
+	let mxc_text = mxc.to_string();
+	let server = mxc.server_name.to_string();
+	let at = Arrival {
+		mxc: &mxc_text,
+		from: &server,
+		origin: "Fetched from another server",
+	};
+	if let Some(why) = self.services.moderation.known_bad(&response.file, Some(at)).await {
 		self.services
 			.moderation
 			.bad_file_found(&mxc.to_string(), &why, "Fetched from another server")
@@ -706,7 +714,14 @@ fn check_legacy_freeze(&self) -> Result {
 /// place.
 #[implement(super::Service)]
 async fn refuse_known_bad(&self, mxc: &Mxc<'_>, file: &[u8]) -> Option<Fetched> {
-	let why = self.services.moderation.known_bad(file).await?;
+	let mxc_text = mxc.to_string();
+	let server = mxc.server_name.to_string();
+	let at = Arrival {
+		mxc: &mxc_text,
+		from: &server,
+		origin: "Fetched from another server",
+	};
+	let why = self.services.moderation.known_bad(file, Some(at)).await?;
 	Some(self.refuse_bad(mxc, &why).await)
 }
 
