@@ -3,9 +3,9 @@
 //! Two servers on one machine form a pair. The *source* (the one with
 //! `twin_server_name` and `twin_api` set) keeps a twin of each of its
 //! accounts on the other, the *twin side* (the one with `twin_of` set): same
-//! name, same password hash, deactivated with it. Twins are invited to the
-//! person's private rooms and the rooms they run, with the same power level,
-//! and join them. Nothing here names either server: swapping the settings
+//! name, same password hash, deactivated with it. With `twin_join_rooms` on,
+//! twins are also invited to the person's private rooms and the rooms they
+//! run, with the same power level, and join them. Nothing here names either server: swapping the settings
 //! swaps the roles.
 //!
 //! The source talks to the twin side over loopback HTTP on the twin's admin

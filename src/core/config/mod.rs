@@ -2566,6 +2566,15 @@ pub struct Config {
 	)]
 	pub twin_sync_interval: Duration,
 
+	/// Source side: invite each twin to the person's private rooms and the
+	/// rooms they run, and join it there. Off, twins are only accounts:
+	/// nobody's backup account turns up in their rooms on its own, and the
+	/// person can still invite it like anyone else.
+	///
+	/// default: false
+	#[serde(default)]
+	pub twin_join_rooms: bool,
+
 	/// Source side: most rooms a twin is invited to or joined in one sync
 	/// run, so the first catch-up is spread out.
 	///

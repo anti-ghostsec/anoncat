@@ -230,6 +230,10 @@ async fn sync_rooms(&self, api: &Api<'_>) -> Result<(), ()> {
 		return Ok(());
 	};
 
+	if !config.twin_join_rooms {
+		return Ok(());
+	}
+
 	let server_user: &UserId = &services.globals.server_user;
 	let mut users: Vec<OwnedUserId> = services
 		.users
