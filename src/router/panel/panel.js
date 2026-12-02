@@ -2515,7 +2515,8 @@ function capabilityTags(c) {
 	return tags.length ? tags : [h("span", { class: "muted small" }, "no capabilities")];
 }
 
-pages.plugins = async (main) => {
+pages.plugins = async (main, params) => {
+	const { call: api, name, pick } = await serverPick("plugins", params);
 	let res = await api("GET", PLUGINS);
 	const draw = () => {
 		const items = res.plugins.map((p) => {
@@ -2558,6 +2559,7 @@ pages.plugins = async (main) => {
 		});
 		fill(main, 
 			h("h1", {}, "Plugins"),
+			pick ? h("div", { class: "toolbar" }, pick, h("span", { class: "muted small" }, `Each server approves and loads its own plugins; this shows ${name}.`)) : null,
 			h("p", { class: "muted" }, "WebAssembly plugins from ", h("span", { class: "mono" }, res.dir), ": put ", h("span", { class: "mono" }, "<name>.wasm"), " and its manifest ", h("span", { class: "mono" }, "<name>.toml"), " there. A plugin loads only once you approve the capabilities its manifest declares. A plugin that keeps failing (a time or memory limit) is unloaded and shows here."),
 			h("div", { class: "toolbar" }, h("button", { class: "ghost small", onclick: () => render() }, "Refresh")),
 			items.length ? h("div", { class: "notices" }, items) : h("p", { class: "muted" }, "No plugins in the directory."));
