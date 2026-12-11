@@ -58,6 +58,18 @@ if ! cmp -s "$TORRC.new" "$TORRC" 2>/dev/null; then
 else
 	rm "$TORRC.new"
 fi
+# At home, Tor may only use the VPN (wg0) and loopback, like anoncat itself:
+# if the VPN drops, Tor stops reaching out instead of going out from the home
+# address. A VPS has no home address to hide, so it's left alone there.
+DROPIN=/etc/systemd/system/tor@$INSTANCE.service.d
+if ip link show wg0 >/dev/null 2>&1; then
+	install -d -m 0755 "$DROPIN"
+	# Stopped with the VPN (anoncat-reconnect starts it again), since
+	# systemd holds wg0 by an index that changes when the VPN reconnects.
+	printf '[Unit]\nBindsTo=sys-subsystem-net-devices-wg0.device\nAfter=sys-subsystem-net-devices-wg0.device\n\n[Service]\nRestrictNetworkInterfaces=lo wg0\n' > "$DROPIN/anoncat-vpn-only.conf"
+	systemctl daemon-reload
+	echo "Tor kept to the VPN (wg0) and loopback"
+fi
 # The unit checks the config before it starts Tor.
 systemctl enable "tor@$INSTANCE.service" >/dev/null
 systemctl restart "tor@$INSTANCE.service" || die "Tor didn't start; see journalctl -u tor@$INSTANCE"

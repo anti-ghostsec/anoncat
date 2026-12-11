@@ -4,7 +4,8 @@
 # tunnel comes back after they've stopped. A quick reconnect brings wg0 back
 # while they're still stopping, and systemd drops those starts. This waits
 # for the stop to finish, then starts them. ($$ is a $ for bash: systemd
-# would expand a single one itself.)
+# would expand a single one itself.) The onion's Tor, kept to wg0 the same
+# way (see anoncat-onion), is started again with them.
 [Unit]
 Description=Start anoncat again after the VPN reconnects
 BindsTo=sys-subsystem-net-devices-wg0.device
@@ -26,6 +27,7 @@ ExecStart=/bin/bash -c '\
 		[[ -z $$jobs && $$state != deactivating ]] && break; \
 		sleep 1; \
 	done; \
+	if systemctl -q is-enabled tor@anoncat.service; then systemctl start --no-block tor@anoncat.service; fi; \
 	exec systemctl start --no-block anoncat.socket anoncat.service'
 
 [Install]
