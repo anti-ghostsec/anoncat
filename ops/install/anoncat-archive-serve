@@ -31,7 +31,8 @@ VPS_HOST_ALIAS=$1
 mountpoint -q "$DATA" || die "$DATA isn't mounted; run: anoncat-vault unlock"
 [[ -d $MEDIA ]] || die "no $MEDIA"
 ip link show anoncat-vps &>/dev/null || die "the VPS tunnel is down; run anoncat-vps-link first"
-known=/home/nully/.ssh/known_hosts_vps
+ADMIN_HOME=${ANONCAT_ADMIN_HOME:-$(getent passwd "${SUDO_USER:-$(id -un 1000 2>/dev/null)}" | cut -d: -f6)}  # the admin's home, where the SSH keys are
+known=$ADMIN_HOME/.ssh/known_hosts_vps
 [[ -f $known ]] || die "no $known: connect to the VPS once first"
 
 step "sftp-server (the file-serving half of OpenSSH; no server, nothing listens)"

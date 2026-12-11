@@ -10,8 +10,9 @@ set -euo pipefail
 DATA=/Drives/server/data
 KEYFILE=$DATA/secrets/dynu-key
 VPS_ADDR=10.78.0.1
-KEY=/home/nully/.ssh/anoncat-vps
-KNOWN=/home/nully/.ssh/known_hosts_vps
+ADMIN_HOME=${ANONCAT_ADMIN_HOME:-$(getent passwd "${SUDO_USER:-$(id -un 1000 2>/dev/null)}" | cut -d: -f6)}  # the admin's home, where the SSH keys are
+KEY=$ADMIN_HOME/.ssh/anoncat-vps
+KNOWN=$ADMIN_HOME/.ssh/known_hosts_vps
 
 die() { echo "anoncat-cutover-dns: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }

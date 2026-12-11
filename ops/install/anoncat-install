@@ -12,7 +12,8 @@ set -euo pipefail
 OPS=$(cd "$(dirname "$0")/.." && pwd)
 DATA=/Drives/server/data
 OLD_TLS=/Drives/server/tls
-OLD_KEY=/home/nully/.config/anoncat/dynu-key
+ADMIN_HOME=${ANONCAT_ADMIN_HOME:-$(getent passwd "${SUDO_USER:-$(id -un 1000 2>/dev/null)}" | cut -d: -f6)}  # the admin's home, where the SSH keys are
+OLD_KEY=$ADMIN_HOME/.config/anoncat/dynu-key
 USER_=anoncat
 BIN=/usr/local/bin/anoncat
 LIB=/usr/local/lib/anoncat

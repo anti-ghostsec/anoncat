@@ -20,8 +20,9 @@ set -euo pipefail
 
 DATA=/Drives/server/data
 VPS_ADDR=10.78.0.1
-KEY=/home/nully/.ssh/anoncat-vps
-KNOWN=/home/nully/.ssh/known_hosts_vps
+ADMIN_HOME=${ANONCAT_ADMIN_HOME:-$(getent passwd "${SUDO_USER:-$(id -un 1000 2>/dev/null)}" | cut -d: -f6)}  # the admin's home, where the SSH keys are
+KEY=$ADMIN_HOME/.ssh/anoncat-vps
+KNOWN=$ADMIN_HOME/.ssh/known_hosts_vps
 
 UNITS="anoncat.service anoncat.socket anoncat-netd.service"
 UNDO="systemctl unmask $UNITS; for u in $UNITS; do [ -f /etc/systemd/system/\$u.home ] && mv /etc/systemd/system/\$u.home /etc/systemd/system/\$u; done; systemctl daemon-reload; systemctl start anoncat.socket anoncat.service anoncat-netd.service"

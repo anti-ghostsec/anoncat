@@ -28,8 +28,9 @@ HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
 LIST=$HERE/addresses.json
 SIGNED=$HERE/addresses.signed.json
 VALID_DAYS=365
-VPS_KEY=/home/nully/.ssh/anoncat-vps
-VPS_KNOWN=/home/nully/.ssh/known_hosts_vps
+ADMIN_HOME=${ANONCAT_ADMIN_HOME:-$(getent passwd "${SUDO_USER:-$(id -un 1000 2>/dev/null)}" | cut -d: -f6)}  # the admin's home, where the SSH keys are
+VPS_KEY=$ADMIN_HOME/.ssh/anoncat-vps
+VPS_KNOWN=$ADMIN_HOME/.ssh/known_hosts_vps
 # The VPS's public address, as its host key is saved (anoncat-failover install).
 VPS_IP=$(sed -n 's/^VPS_IP=//p' /etc/anoncat/failover.env 2>/dev/null)
 

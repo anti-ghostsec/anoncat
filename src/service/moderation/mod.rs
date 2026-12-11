@@ -1941,7 +1941,7 @@ mod tests {
 	#[test]
 	fn ids_never_reach_the_ai() {
 		assert_eq!(
-			pseudonymize("ask @nully:anoncat.gleeze.com in #help:matrix.org or !abc:x.org:8448"),
+			pseudonymize("ask @alice:example.org in #help:matrix.org or !abc:x.org:8448"),
 			"ask @someone in #a-room or #a-room"
 		);
 		assert_eq!(pseudonymize("email me@home or 10:30"), "email me@home or 10:30");
