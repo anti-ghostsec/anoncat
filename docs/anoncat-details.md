@@ -93,7 +93,11 @@ or relay in front) sets these up. If you set a server up some other way, check e
   `ops/vps/router/haproxy.cfg` sends its log to `/dev/null`.
 - **The real client address, not a header.** `ip_source = "connect_info"` unless a proxy you run
   sets the header, and `ip_source_trust_loopback = false` when a proxy on the same machine passes
-  connections through, so clients can't name their own address.
+  connections through, so clients can't name their own address. With a proxy passing TLS through,
+  the server then sees every client as the proxy, so limits are for everyone together, not per
+  person: the sign-up limit already counts everyone, and the per-address limits only apply to
+  email and single sign-on, which anoncat doesn't use. Don't turn on the PROXY protocol to get
+  addresses back; that brings real client addresses to the server.
 - **Deleted text not kept.** `redaction_retention_seconds = 0`.
 - **Retention.** Decide how long messages and files stay (the `cleanup_*` settings) and say so on
   your rules page. Less kept is less to leak.
