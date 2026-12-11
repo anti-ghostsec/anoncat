@@ -66,7 +66,11 @@ for unit in "${UNITS[@]}"; do
 	install -m 0644 "$OPS/systemd/$unit" /etc/systemd/system/
 done
 systemctl daemon-reload
-echo "DNS via Proton for anoncat only, RAM-only logs, ${#UNITS[@]} units"
+# The kernel's connection table holds each connection's address in RAM; an
+# idle one is forgotten after an hour instead of the default five days.
+printf '# Forget idle connections (and their addresses) after an hour, not 5 days.\nnet.netfilter.nf_conntrack_tcp_timeout_established = 3600\n' > /etc/sysctl.d/60-anoncat-conntrack.conf
+sysctl -q -p /etc/sysctl.d/60-anoncat-conntrack.conf 2>/dev/null || true
+echo "DNS via Proton for anoncat only, RAM-only logs, idle connections forgotten after 1h, ${#UNITS[@]} units"
 
 step "This machine's own access"
 # Matrix apps here can't reach the public address (the tunnel doesn't carry

@@ -14,9 +14,10 @@ It started from a copy of [Tuwunel](https://github.com/matrix-construct/tuwunel)
 
 ### What anoncat adds
 
-- No client IP addresses stored, and logs kept in memory only
+- No client IP addresses stored, logs kept in memory only, and idle connections forgotten after an hour
 - Location and camera details stripped from uploaded pictures and videos
-- Messages deleted after 30 days, and media messages after 90
+- Deleting a message deletes its files from the server too, forwards included
+- Optional automatic deletion of old messages and files (30 and 90 days in the template)
 - Push notifications that carry no message text, sender or room name
 - Presence off, and new private rooms encrypted by default
 - All data in an encrypted container that needs a passphrase after every restart
@@ -32,7 +33,7 @@ Sign up at <https://anoncat.gleeze.com/register>, or enter `anoncat.gleeze.com` 
 
 ### Running your own
 
-anoncat builds and runs like Tuwunel, so most of the [Tuwunel documentation](https://matrix-construct.github.io/tuwunel/) applies. Start from `ops/config/anoncat.toml`, and use `ops/install/anoncat-install` to set up the encrypted container, systemd units and config. The `debian/`, `rpm/`, `arch/`, `nix/`, `docker/` and `quadlet/` folders are still Tuwunel's and haven't been adapted.
+anoncat builds and runs like Tuwunel, so most of the [Tuwunel documentation](https://matrix-construct.github.io/tuwunel/) applies. Start from `ops/config/anoncat.toml`, and use `ops/install/anoncat-install` to set up the encrypted container, systemd units and config. Before opening it to people, go through [the privacy settings not to skip](docs/anoncat-details.md#running-your-own-privacy-settings-not-to-skip). The `debian/`, `rpm/`, `arch/`, `nix/`, `docker/` and `quadlet/` folders are still Tuwunel's and haven't been adapted.
 
 ### Reporting a problem
 

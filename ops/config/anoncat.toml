@@ -99,12 +99,15 @@ allow_local_presence = false
 allow_incoming_presence = false
 allow_outgoing_presence = false
 
-# Deleted messages aren't kept (save_unredacted_events is off); if that is
-# ever turned on, keep the originals a week at most.
-redaction_retention_seconds = 604800
+# Deleted messages aren't kept: the original text of a deleted message is
+# dropped at once, not held for a week (Tuwunel's default).
+redaction_retention_seconds = 0
 
-# Profiles only for signed-in users.
+# Profiles only for signed-in users here. Other servers may look profiles up
+# (names, pictures, and the keys Whisker needs to encrypt to people here);
+# set false if nobody uses Whisker and you'd rather they couldn't.
 require_auth_for_profile_requests = true
+allow_inbound_profile_lookup_federation_requests = true
 
 # --- speed: the RAM-first profile (bench "ramfull") -----------------------------
 db_cache_capacity_mb = 16384.0
@@ -113,6 +116,9 @@ rocksdb_max_write_buffer_number = 6
 rocksdb_cache_compactions = true
 
 # --- cleanup ---------------------------------------------------------------------
+# Less kept is less to leak. Each of these may be set to "0" to keep things
+# forever (anoncat.gleeze.com keeps its history, with old files moved to an
+# archive); the values below are the private choice.
 cleanup_remote_media_max_age = "30d"
 # Messages go after 30 days; ones with a picture, video, audio or file after
 # 90. Encrypted messages can't be told apart, so they go after 30.

@@ -33,6 +33,10 @@ printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=64M\nMaxRetentionSec=2day\n' 
 systemctl restart systemd-journald
 rm -rf /var/log/journal /var/log/*.log /var/log/*.gz /var/log/syslog* /var/log/auth.log* /var/log/messages* 2>/dev/null || true
 : > /var/log/wtmp; : > /var/log/btmp; : > /var/log/lastlog 2>/dev/null || true
+# The kernel's connection table holds each connection's address in RAM; an
+# idle one is forgotten after an hour instead of the default five days.
+printf '# Forget idle connections (and their addresses) after an hour, not 5 days.\nnet.netfilter.nf_conntrack_tcp_timeout_established = 3600\n' > /etc/sysctl.d/60-anoncat-conntrack.conf
+sysctl -q -p /etc/sysctl.d/60-anoncat-conntrack.conf 2>/dev/null || true
 
 # No disk swap: it would hold decrypted data unencrypted. Compressed RAM
 # instead, so a memory spike slows the server rather than killing it.
