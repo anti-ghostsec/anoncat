@@ -113,7 +113,7 @@ impl super::super::Service {
 						.await
 						.map_err(|_| error)?;
 					drop(lock);
-					if original.on_disk {
+					if self.too_big_for_thumbnail(&original) {
 						return Err!(Request(NotFound("No thumbnail for a file this big.")));
 					}
 
@@ -123,8 +123,15 @@ impl super::super::Service {
 		};
 
 		// a file too big to hold went to disk: no picture is made from it
-		if fetched.on_disk {
+		if self.too_big_for_thumbnail(&fetched) {
 			return Err!(Request(NotFound("No thumbnail for a file this big.")));
+		}
+
+		// a small one sent without a length went to disk too: its picture is
+		// made from storage, as `media` holds none of it
+		if fetched.on_disk {
+			drop(lock);
+			return self.get_thumbnail(mxc, dim, animate, None).await;
 		}
 
 		// a peer may ignore the parameter and this answers the caller directly,
@@ -135,6 +142,13 @@ impl super::super::Service {
 
 		self.store_still(mxc, &normalized, fetched.media)
 			.await
+	}
+
+	/// Whether a fetched file is too big to make a picture from: it went to
+	/// disk for its size, not only because the peer sent no length.
+	fn too_big_for_thumbnail(&self, fetched: &super::super::Fetched) -> bool {
+		fetched.on_disk
+			&& fetched.disk_len > u64::try_from(self.spool_over()).unwrap_or(u64::MAX)
 	}
 
 	/// Downloads a thumbnail, waiting for a pending upload when requested.

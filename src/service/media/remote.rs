@@ -289,7 +289,7 @@ async fn handle_thumbnail_file(
 	let animates = Some(walk.animates());
 	let media = fetched_media(content, content_disposition);
 
-	Ok(Fetched { media, animates, on_disk: false })
+	Ok(Fetched { media, animates, on_disk: false, disk_len: 0 })
 }
 
 #[implement(super::Service)]
@@ -323,7 +323,7 @@ async fn handle_content_file(&self, mxc: &Mxc<'_>, content: Content) -> Result<F
 
 	let media = fetched_media(content, content_disposition);
 
-	Ok(Fetched { media, animates, on_disk: false })
+	Ok(Fetched { media, animates, on_disk: false, disk_len: 0 })
 }
 
 #[implement(super::Service)]
@@ -341,7 +341,7 @@ async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Fetched
 
 	// nothing files a redirected object, so no walk of it has happened and the
 	// one caller that asks pays for its own
-	Ok(Fetched { media, animates: None, on_disk: false })
+	Ok(Fetched { media, animates: None, on_disk: false, disk_len: 0 })
 }
 
 /// Assembles what a peer answered into media under the disposition it was
@@ -520,7 +520,7 @@ async fn store_arrived(&self, mxc: &Mxc<'_>, arrived: Arrived) -> Result<Fetched
 		content_disposition: Some(content_disposition),
 	};
 
-	Ok(Fetched { media, animates: None, on_disk: true })
+	Ok(Fetched { media, animates: None, on_disk: true, disk_len: file.len })
 }
 
 // Handles and adjusts the error for the caller to determine if they should
@@ -743,5 +743,6 @@ async fn refuse_bad(&self, mxc: &Mxc<'_>, why: &str) -> Fetched {
 		media: self.stand_in_picture(&choice),
 		animates: Some(false),
 		on_disk: false,
+		disk_len: 0,
 	}
 }

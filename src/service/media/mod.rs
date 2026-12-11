@@ -91,6 +91,10 @@ pub struct Fetched {
 	/// `media` holds none of it: it is served from storage
 	/// ([`Service::get_piece`]).
 	pub(crate) on_disk: bool,
+	/// The stored size of a file that went to disk; 0 otherwise. A peer that
+	/// sends no length (Synapse's multipart does not) lands even a small
+	/// picture on disk, and this tells such a picture from a big file.
+	pub(crate) disk_len: u64,
 }
 
 /// One row of a user's uploaded media, holding only the fields tuwunel can
@@ -807,10 +811,17 @@ impl Service {
 		}
 
 		// Too big to hold: it was stored, and is streamed from there.
-		match self.get_piece(mxc).await {
-			| Some(media) => Ok(media),
-			| None => Err!(Request(TooLarge("This file is too big to load here."))),
+		if let Some(media) = self.get_piece(mxc).await {
+			return Ok(media);
 		}
+
+		// A small file the peer sent without a length (Synapse's multipart)
+		// went to disk too, and is read back from storage like any other.
+		if fetched.disk_len <= u64::try_from(self.spool_over()).unwrap_or(u64::MAX) {
+			return self.get(mxc, None).await;
+		}
+
+		Err!(Request(TooLarge("This file is too big to load here.")))
 	}
 
 	/// Get file from local storage while waiting up to a timeout_ms if it is
