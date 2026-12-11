@@ -252,6 +252,108 @@ fn check_name(filename: Option<&str>) -> Result {
 	Ok(())
 }
 
+/// Takes out of the index what nothing needs any more: links to this
+/// server's own files that are gone, links seen only in rooms this server has
+/// left, and the post counts of accounts that are gone or deactivated. Run by
+/// the cleanup; skipped while the index is being read again.
+/// Returns (links, counts) removed.
+#[implement(super::Service)]
+pub async fn prune_index(&self) -> (usize, usize) {
+	if self.scan.running.load(Ordering::Relaxed) {
+		return (0, 0);
+	}
+
+	let keys: Vec<Vec<u8>> = self
+		.mxc_rooms
+		.raw_keys()
+		.ignore_err()
+		.map(<[u8]>::to_vec)
+		.collect()
+		.await;
+
+	let our_name = self.services.globals.server_name();
+	let mut gone_files: HashMap<String, bool> = HashMap::new();
+	let mut left_rooms: HashMap<OwnedRoomId, bool> = HashMap::new();
+	let mut links = 0_usize;
+	for key in &keys {
+		let Some(split) = key.iter().position(|&b| b == 0xFF) else {
+			continue;
+		};
+		let (Ok(mxc), Ok(room)) = (
+			std::str::from_utf8(&key[..split]),
+			std::str::from_utf8(&key[split.saturating_add(1)..]),
+		) else {
+			continue;
+		};
+
+		let file_gone = match gone_files.get(mxc) {
+			| Some(&gone) => gone,
+			| None => {
+				let gone = match <Mxc<'_>>::try_from(mxc) {
+					| Ok(parsed) if self.services.globals.server_is_ours(parsed.server_name) =>
+						self.services.media.media_entry(&parsed).await.is_none(),
+					| _ => false,
+				};
+				gone_files.insert(mxc.to_owned(), gone);
+				gone
+			},
+		};
+
+		let room_left = match OwnedRoomId::try_from(room) {
+			| Ok(room) => match left_rooms.get(&room) {
+				| Some(&left) => left,
+				| None => {
+					let left = !self
+						.services
+						.state_cache
+						.server_in_room(our_name, &room)
+						.await;
+					left_rooms.insert(room, left);
+					left
+				},
+			},
+			| Err(_) => true,
+		};
+
+		if file_gone || room_left {
+			self.mxc_rooms.remove(key.as_slice());
+			links = links.saturating_add(1);
+		}
+	}
+
+	let users: Vec<Vec<u8>> = self
+		.sender_posts
+		.raw_keys()
+		.ignore_err()
+		.map(<[u8]>::to_vec)
+		.collect()
+		.await;
+	let mut counts = 0_usize;
+	for key in &users {
+		let keep = match std::str::from_utf8(key).ok().and_then(|u| UserId::parse(u).ok()) {
+			| Some(user) =>
+				self.services.users.exists(&user).await
+					&& !self
+						.services
+						.users
+						.is_deactivated(&user)
+						.await
+						.unwrap_or(false),
+			| None => false,
+		};
+		if !keep {
+			self.sender_posts.remove(key.as_slice());
+			counts = counts.saturating_add(1);
+		}
+	}
+
+	if links > 0 || counts > 0 {
+		info!(links, counts, "Pruned the media index");
+	}
+
+	(links, counts)
+}
+
 /// Rooms an mxc:// link has been seen in.
 #[implement(super::Service)]
 pub async fn rooms_of(&self, mxc: &str) -> Vec<OwnedRoomId> {
