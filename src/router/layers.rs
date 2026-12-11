@@ -40,7 +40,7 @@ use tower_http::{
 	trace::{DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
-use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, state::Guard};
+use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, UntrustedLoopback, state::Guard};
 use tuwunel_core::{
 	Result, Server, config::IpSource, debug, error, utils::content_disposition::content_type_is,
 };
@@ -110,6 +110,9 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 		})
 		.layer(trusted_peer_subnets_layer(&server.config.ip_source_trusted_subnets))
 		.layer(ip_source_layer(server.config.ip_source))
+		.layer(option_layer(
+			(!server.config.ip_source_trust_loopback).then_some(Extension(UntrustedLoopback)),
+		))
 		.layer(ResponseBodyTimeoutLayer::new(Duration::from_secs(
 			server.config.client_response_timeout,
 		)))

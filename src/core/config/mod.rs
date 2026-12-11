@@ -1060,6 +1060,18 @@ pub struct Config {
 	#[serde(default)]
 	pub ip_source_trusted_subnets: Vec<IpNet>,
 
+	/// Whether loopback peers bypass `ip_source` the way trusted subnets do.
+	/// Turn this off when a proxy on the same machine passes connections
+	/// through without saying who sent them (haproxy in TCP mode, say):
+	/// otherwise every client arrives from loopback and any of them can
+	/// forge its address with a header.
+	///
+	/// Changing this value requires a server restart.
+	///
+	/// default: true
+	#[serde(default = "true_fn")]
+	pub ip_source_trust_loopback: bool,
+
 	/// Grace period for clean shutdown of federation requests (seconds).
 	///
 	/// reloadable: yes

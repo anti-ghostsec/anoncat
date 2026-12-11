@@ -43,6 +43,12 @@ pub struct ConfiguredIpSource(pub IpSource);
 #[derive(Clone, Debug)]
 pub struct TrustedPeerSubnets(pub Arc<[IpNet]>);
 
+/// Installed when `ip_source_trust_loopback` is off: a loopback peer is then
+/// a proxy passing connections through, not a local bridge, so it gets no
+/// bypass and headers it carries aren't believed.
+#[derive(Clone, Copy, Debug)]
+pub struct UntrustedLoopback;
+
 impl<S> FromRequestParts<S> for ClientIp
 where
 	S: Sync,
@@ -77,7 +83,7 @@ fn peer_is_trusted(extensions: &Extensions) -> bool {
 
 	let peer = addr.ip().to_canonical();
 
-	peer.is_loopback()
+	(peer.is_loopback() && extensions.get::<UntrustedLoopback>().is_none())
 		|| extensions
 			.get::<TrustedPeerSubnets>()
 			.is_some_and(|TrustedPeerSubnets(nets)| nets.iter().any(|net| net.contains(&peer)))
@@ -207,7 +213,7 @@ mod tests {
 	use ipnet::IpNet;
 	use tuwunel_core::config::IpSource;
 
-	use super::{ClientIp, ConfiguredIpSource, TrustedPeerSubnets};
+	use super::{ClientIp, ConfiguredIpSource, TrustedPeerSubnets, UntrustedLoopback};
 
 	fn trusted(nets: &[&str]) -> TrustedPeerSubnets {
 		let nets: Arc<[IpNet]> = nets
@@ -341,6 +347,22 @@ mod tests {
 
 		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
 		assert_eq!(ip.to_string(), "9.9.9.9");
+	}
+
+	#[tokio::test]
+	async fn untrusted_loopback_ignores_forged_header() {
+		// A proxy passing TLS through (haproxy in TCP mode) makes every client
+		// a loopback peer; a header one of them sends must not be believed.
+		let socket_addr = SocketAddr::from(([127, 0, 0, 1], 38000));
+		let mut parts = parts([("X-Forwarded-For", "9.9.9.9")]);
+		parts.extensions.insert(ConnectInfo(socket_addr));
+		parts
+			.extensions
+			.insert(ConfiguredIpSource(IpSource::ConnectInfo));
+		parts.extensions.insert(UntrustedLoopback);
+
+		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
+		assert_eq!(ip.to_string(), "127.0.0.1");
 	}
 
 	#[tokio::test]

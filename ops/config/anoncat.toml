@@ -43,6 +43,9 @@ admin_signal_execute = ["server backup-database"]
 # No proxy in front, so the client address is the connection's own; headers
 # can't fake it. Only used by in-memory rate limits.
 ip_source = "connect_info"
+# A proxy on this machine (haproxy passing TLS through) makes every client
+# arrive from loopback; don't let them name their own address in a header.
+ip_source_trust_loopback = false
 
 log = "warn"
 

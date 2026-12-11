@@ -7,7 +7,7 @@ mod request;
 mod response;
 pub mod state;
 
-pub use client_ip::{ConfiguredIpSource, TrustedPeerSubnets};
+pub use client_ip::{ConfiguredIpSource, TrustedPeerSubnets, UntrustedLoopback};
 
 pub use self::{
 	args::{Args as Ruma, ArgsAdmin as RumaAdmin},

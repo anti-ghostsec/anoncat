@@ -92,7 +92,8 @@ or relay in front) sets these up. If you set a server up some other way, check e
 - **No access logs in front.** A reverse proxy logs every visitor's address unless told not to;
   `ops/vps/router/haproxy.cfg` sends its log to `/dev/null`.
 - **The real client address, not a header.** `ip_source = "connect_info"` unless a proxy you run
-  sets the header.
+  sets the header, and `ip_source_trust_loopback = false` when a proxy on the same machine passes
+  connections through, so clients can't name their own address.
 - **Deleted text not kept.** `redaction_retention_seconds = 0`.
 - **Retention.** Decide how long messages and files stay (the `cleanup_*` settings) and say so on
   your rules page. Less kept is less to leak.
