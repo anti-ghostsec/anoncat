@@ -263,6 +263,7 @@ fn register_client_misc_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::well_known_support)
 		.route("/.well-known/matrix/client", get(client::well_known_client))
 		.route("/.well-known/anoncat/addresses.json", get(client::anoncat_addresses))
+		.route("/_anoncat/client/v1/media/delete", post(client::anoncat_delete_own_media))
 		.ruma_route(&client::tuwunel_remote_version)
 		.route("/_tuwunel/server_version", get(client::tuwunel_server_version))
 		.route(

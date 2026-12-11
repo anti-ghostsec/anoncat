@@ -61,6 +61,27 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 		.save_original_pdu(event_id, &pdu, state_lock)
 		.await;
 
+	// Someone deleting their own message deletes the files they posted in
+	// it too, forwards included (see `delete_media_of_redacted`). In the
+	// background: it may wait on the archive, and the room is locked here.
+	let sender = pdu.get("sender").and_then(CanonicalJsonValue::as_str);
+	if let (Some(sender), Some(content)) = (sender, pdu.get("content"))
+		&& sender == reason.sender().as_str()
+	{
+		let content = content.to_string();
+		if content.contains("mxc://")
+			&& let Ok(sender) = ruma::OwnedUserId::try_from(sender)
+		{
+			let services = self.services.clone();
+			self.services.server.runtime().spawn(async move {
+				services
+					.moderation
+					.delete_media_of_redacted(&sender, &sender, &content)
+					.await;
+			});
+		}
+	}
+
 	let body = pdu["content"]
 		.as_object()
 		.and_then(|obj| obj.get("body"))

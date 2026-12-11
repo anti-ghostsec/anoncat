@@ -7,6 +7,7 @@ use tuwunel_api::router::{self, ClientIp, Ruma, RumaResponse, State};
 use tuwunel_service::{Services, rooms::timeline::PdusIterItem};
 
 pub(crate) mod account;
+pub(crate) mod anoncat_media;
 pub(crate) mod account_data;
 pub(crate) mod alias;
 pub(crate) mod appservice;
@@ -181,6 +182,7 @@ pub(crate) use self::{
 	voip::turn_server_route,
 	well_known::{anoncat_addresses, well_known_client, well_known_support},
 };
+pub(crate) use self::anoncat_media::anoncat_delete_own_media;
 pub use self::{
 	context::{ContextArgs, event_context},
 	directory::get_public_rooms_filtered_helper,

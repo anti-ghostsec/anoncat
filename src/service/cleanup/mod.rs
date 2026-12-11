@@ -420,6 +420,9 @@ async fn run_once(&self) -> Result<Report> {
 			.await;
 	}
 
+	// Deleted files whose archive copy was out of reach go from it now.
+	self.services.media.retry_archive_deletes().await;
+
 	// Old uploads are always copied to the archive; their originals only
 	// leave this disk once it's past `media_archive_evict_percent`.
 	let config = &self.services.config;

@@ -555,6 +555,75 @@ pub async fn delete_uploads(&self, user: &UserId, only_pieces: bool) -> Result<(
 	Ok((items, bytes))
 }
 
+/// Deletes one of this server's files for the account that uploaded it,
+/// with its thumbnails, here and in the archive. Every message carrying it
+/// stops showing it, forwards included: whoever posted a file decides when
+/// it's gone, not whoever passed it on. Returns whether it was deleted; a
+/// file another account uploaded, or that isn't this server's, is refused.
+#[implement(super::Service)]
+pub async fn delete_own_media(&self, user: &UserId, mxc: &str) -> Result<bool> {
+	let Ok(parsed) = <Mxc<'_>>::try_from(mxc) else {
+		return Err!(Request(InvalidParam("That isn't an mxc:// link.")));
+	};
+
+	if !self.services.globals.server_is_ours(parsed.server_name) {
+		return Err!(Request(Forbidden("Only this server's own files can be deleted here.")));
+	}
+
+	match self.services.media.uploader(&parsed).await {
+		| Some(uploader) if uploader.as_str() == user.as_str() => {},
+		// Already gone, or never recorded: nothing to do.
+		| None => return Ok(false),
+		| Some(_) => return Err!(Request(Forbidden("Only the account that uploaded a file can delete it."))),
+	}
+
+	self.services.media.delete(&parsed).await?;
+
+	let prefix = mxc_prefix(mxc);
+	let keys: Vec<Vec<u8>> = self
+		.mxc_rooms
+		.raw_keys_prefix(&prefix)
+		.ignore_err()
+		.map(<[u8]>::to_vec)
+		.collect()
+		.await;
+	for key in &keys {
+		self.mxc_rooms.remove(key.as_slice());
+	}
+
+	Ok(true)
+}
+
+/// When someone deletes their own message, deletes the files it carried
+/// that they uploaded (forwarded copies stop showing them too). Encrypted
+/// messages hide which file they carry, so for those the app asks with
+/// [`Service::delete_own_media`] itself. Returns how many were deleted.
+#[implement(super::Service)]
+pub async fn delete_media_of_redacted(&self, redacter: &UserId, sender: &UserId, content: &str) -> usize {
+	if redacter != sender
+		|| !self.services.globals.user_is_local(sender)
+		|| !content.contains("mxc://")
+	{
+		return 0;
+	}
+
+	let mut deleted = 0_usize;
+	for mxc in mxcs_in(content) {
+		match self.delete_own_media(sender, &mxc).await {
+			| Ok(true) => deleted = deleted.saturating_add(1),
+			| Ok(false) => {},
+			// Someone else's file (a forward of it, say): that stays theirs.
+			| Err(e) => tuwunel_core::debug!("Kept {mxc} of a deleted message: {e}"),
+		}
+	}
+
+	if deleted > 0 {
+		info!(deleted, "Deleted the files of a message its sender deleted");
+	}
+
+	deleted
+}
+
 /// Messages that carry a file, or could: everything a person posts.
 fn is_post(kind: &TimelineEventType) -> bool {
 	matches!(

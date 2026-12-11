@@ -128,6 +128,9 @@ pub struct Service {
 	/// Media the admins (or the AI moderation) hid until review: still
 	/// stored, served to nobody. Keyed by the mxc URI.
 	hidden: Arc<tuwunel_database::Map>,
+	/// Archive copies of deleted media that couldn't be removed because the
+	/// archive was out of reach, keyed by path; retried by the cleanup.
+	archive_deletes: Arc<tuwunel_database::Map>,
 	services: Arc<crate::services::OnceServices>,
 	url_preview_mutex: MutexMap<String, ()>,
 	federation_mutex: MutexMap<String, ()>,
@@ -195,6 +198,7 @@ impl crate::Service for Service {
 		let service = Arc::new(Self {
 			db: Data::new(args.db),
 			hidden: args.db["anoncat_hidden_media"].clone(),
+			archive_deletes: args.db["anoncat_archive_deletes"].clone(),
 			services: args.services.clone(),
 			url_preview_mutex: MutexMap::new(),
 			federation_mutex: MutexMap::new(),
@@ -1080,6 +1084,10 @@ impl Service {
 		Ok(entries)
 	}
 
+	/// The local account that uploaded the media at this MXC, if the uploader
+	/// index knows it.
+	pub async fn uploader(&self, mxc: &Mxc<'_>) -> Option<OwnedUserId> { self.db.mxc_user(mxc).await }
+
 	/// Derivable metadata for the single media item at the given MXC, with the
 	/// uploading local user resolved from the uploader index when present.
 	#[tracing::instrument(level = "debug", skip(self))]
@@ -1391,6 +1399,13 @@ impl Service {
 		self.storage_providers()
 			.stream()
 			.filter_map(async |provider| {
+				// The archive may be out of reach (the home PC offline): its
+				// copy is then removed later instead of lingering there.
+				if self.is_archive(provider) {
+					self.delete_from_archive(provider, &path).await;
+					return Some(());
+				}
+
 				debug!(
 					?key, ?path, provider = ?provider.name,
 					"Deleting media file from provider",

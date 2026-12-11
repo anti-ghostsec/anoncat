@@ -13,11 +13,20 @@
 //! The archive must hold a file named [`MARKER`] at its top: without it (a
 //! mount that isn't mounted, say), nothing is moved, so files never land on
 //! the server's own disk under the archive's name.
+//!
+//! Deleted media goes from the archive too. When the archive can't be
+//! reached at that moment, the path is kept (`anoncat_archive_deletes`) and
+//! each cleanup run tries again, so a deleted file doesn't stay on the home
+//! PC for good.
 
 use std::{sync::Arc, time::Duration};
 
-use futures::TryStreamExt;
-use tuwunel_core::{Result, debug_warn, implement, info, utils::time::now_millis, warn};
+use futures::{StreamExt, TryStreamExt};
+use tuwunel_core::{
+	Error, Result, debug_warn, implement, info,
+	utils::{stream::TryIgnore, time::now_millis},
+	warn,
+};
 
 use super::mtime_millis;
 use crate::storage::Provider;
@@ -57,6 +66,77 @@ pub(super) fn archive_provider(&self) -> Option<Arc<Provider>> {
 pub(super) fn is_archive(&self, provider: &Provider) -> bool {
 	let name = &self.services.config.media_archive_provider;
 	!name.is_empty() && provider.name == *name
+}
+
+/// Removes a deleted file's copy from the archive. If the archive is out of
+/// reach, or the removal fails for any reason but the file not being there,
+/// the path is kept and [`Service::retry_archive_deletes`] tries again.
+#[implement(super::Service)]
+pub(super) async fn delete_from_archive(&self, archive: &Arc<Provider>, path: &str) {
+	if !self.try_archive_delete(archive, path).await {
+		warn!("A deleted file's archive copy couldn't be removed now; it will be retried.");
+		self.archive_deletes.insert(path.as_bytes(), []);
+	}
+}
+
+/// Whether the file is gone from the archive (removed now, or not there).
+#[implement(super::Service)]
+async fn try_archive_delete(&self, archive: &Arc<Provider>, path: &str) -> bool {
+	if archive.head(MARKER).await.is_err() {
+		return false;
+	}
+
+	match archive.delete_one(path).await {
+		| Ok(()) | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => true,
+		| Err(e) => {
+			debug_warn!("Couldn't remove {path} from the archive: {e}");
+			false
+		},
+	}
+}
+
+/// Tries again to remove archive copies of deleted files that couldn't be
+/// removed before. Returns how many are gone now and how many still wait.
+#[implement(super::Service)]
+pub async fn retry_archive_deletes(&self) -> (usize, usize) {
+	let paths: Vec<String> = self
+		.archive_deletes
+		.raw_keys()
+		.ignore_err()
+		.filter_map(async |key| std::str::from_utf8(key).ok().map(ToOwned::to_owned))
+		.collect()
+		.await;
+
+	if paths.is_empty() {
+		return (0, 0);
+	}
+
+	let Some(archive) = self.archive_provider() else {
+		// No archive any more: nothing left to remove anywhere.
+		for path in &paths {
+			self.archive_deletes.remove(path.as_bytes());
+		}
+		return (0, 0);
+	};
+
+	let (mut done, mut left) = (0_usize, 0_usize);
+	for path in &paths {
+		if self.try_archive_delete(&archive, path).await {
+			self.archive_deletes.remove(path.as_bytes());
+			done = done.saturating_add(1);
+		} else {
+			left = left.saturating_add(1);
+		}
+	}
+
+	if done > 0 {
+		info!("Archive: removed {done} copies of deleted files that were out of reach before.");
+	}
+	if left > 0 {
+		warn!("Archive: {left} copies of deleted files still couldn't be removed; trying again next run.");
+	}
+
+	(done, left)
 }
 
 /// Copies this server's own uploads older than `older_than` to the archive,

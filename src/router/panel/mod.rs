@@ -83,8 +83,9 @@ pub(crate) fn public_router(app: Router, panel: bool) -> Router {
 			.strip_prefix("/_matrix/client/")
 			.and_then(|rest| rest.split_once('/'))
 			.is_some_and(|(_version, rest)| rest.starts_with("admin/"));
-		let admin = path.starts_with("/_anoncat/")
-			|| (panel && (path.starts_with("/_synapse/admin") || client_admin));
+		// `/_anoncat/client/` is for users (their own tokens), not admins.
+		let admin = (path.starts_with("/_anoncat/") && !path.starts_with("/_anoncat/client/"))
+			||(panel && (path.starts_with("/_synapse/admin") || client_admin));
 		async move {
 			if admin {
 				return StatusCode::NOT_FOUND.into_response();
