@@ -16,7 +16,7 @@ It started from a copy of [Tuwunel](https://github.com/matrix-construct/tuwunel)
 
 - No client IP addresses stored, logs kept in memory only, and idle connections forgotten after an hour
 - Location and camera details stripped from uploaded pictures and videos
-- Deleting a message deletes its files from the server too, forwards included
+- Deleting a message deletes its attachment from this server too, forwards here included
 - Optional automatic deletion of old messages and files (30 and 90 days in the template)
 - Push notifications that carry no message text, sender or room name
 - Presence off, and new private rooms encrypted by default

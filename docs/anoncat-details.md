@@ -18,8 +18,10 @@
 - Old messages and files can be deleted automatically. The template deletes messages after 30 days
   and ones with a picture, video or file after 90 (encrypted messages can't be told apart, so they
   go after 30). anoncat.gleeze.com keeps its history instead, and moves old files to an archive.
-- Deleting a message you sent deletes the files in it from the server too, forwards included.
-  Encrypted messages hide their files from the server, so Whisker asks for that itself.
+- Deleting a message you sent deletes its attachment from this server too, so forwards here stop
+  showing it. A file still in use stays: your profile picture, a room's picture, or an emoji or
+  sticker pack. Other servers may keep a copy they already fetched. Encrypted messages hide their
+  files from the server, so Whisker asks for that itself.
 - The original text of a deleted message is dropped at once, not kept for a week.
 - Presence (who is online) is off.
 - Push notifications carry only the event and room IDs and the unread count, whatever the app asks

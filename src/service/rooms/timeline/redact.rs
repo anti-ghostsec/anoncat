@@ -65,9 +65,11 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 	// it too, forwards included (see `delete_media_of_redacted`). In the
 	// background: it may wait on the archive, and the room is locked here.
 	let sender = pdu.get("sender").and_then(CanonicalJsonValue::as_str);
-	if let (Some(sender), Some(content)) = (sender, pdu.get("content"))
+	let kind = pdu.get("type").and_then(CanonicalJsonValue::as_str);
+	if let (Some(sender), Some(kind), Some(content)) = (sender, kind, pdu.get("content"))
 		&& sender == reason.sender().as_str()
 	{
+		let kind = kind.to_owned();
 		let content = content.to_string();
 		if content.contains("mxc://")
 			&& let Ok(sender) = ruma::OwnedUserId::try_from(sender)
@@ -76,7 +78,7 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 			self.services.server.runtime().spawn(async move {
 				services
 					.moderation
-					.delete_media_of_redacted(&sender, &sender, &content)
+					.delete_media_of_redacted(&sender, &sender, &kind, &content)
 					.await;
 			});
 		}

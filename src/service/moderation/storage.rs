@@ -556,9 +556,10 @@ pub async fn delete_uploads(&self, user: &UserId, only_pieces: bool) -> Result<(
 }
 
 /// Deletes one of this server's files for the account that uploaded it,
-/// with its thumbnails, here and in the archive. Every message carrying it
-/// stops showing it, forwards included: whoever posted a file decides when
-/// it's gone, not whoever passed it on. Returns whether it was deleted; a
+/// with its thumbnails, here and in the archive. Every message on this server
+/// carrying it stops showing it, forwards included: whoever posted a file
+/// decides when it's gone, not whoever passed it on. Other servers keep
+/// whatever copy they already fetched. Returns whether it was deleted; a
 /// file another account uploaded, or that isn't this server's, is refused.
 #[implement(super::Service)]
 pub async fn delete_own_media(&self, user: &UserId, mxc: &str) -> Result<bool> {
@@ -599,8 +600,17 @@ pub async fn delete_own_media(&self, user: &UserId, mxc: &str) -> Result<bool> {
 /// messages hide which file they carry, so for those the app asks with
 /// [`Service::delete_own_media`] itself. Returns how many were deleted.
 #[implement(super::Service)]
-pub async fn delete_media_of_redacted(&self, redacter: &UserId, sender: &UserId, content: &str) -> usize {
+pub async fn delete_media_of_redacted(
+	&self,
+	redacter: &UserId,
+	sender: &UserId,
+	kind: &str,
+	content: &str,
+) -> usize {
+	// Only a message's own attachment: not a reaction, a profile or room
+	// change, or a link typed into the text.
 	if redacter != sender
+		|| !matches!(kind, "m.room.message" | "m.sticker")
 		|| !self.services.globals.user_is_local(sender)
 		|| !content.contains("mxc://")
 	{
@@ -608,7 +618,12 @@ pub async fn delete_media_of_redacted(&self, redacter: &UserId, sender: &UserId,
 	}
 
 	let mut deleted = 0_usize;
-	for mxc in mxcs_in(content) {
+	for mxc in attachments_in(content) {
+		if self.media_in_use(sender, &mxc).await {
+			tuwunel_core::debug!("Kept {mxc} of a deleted message: still in use");
+			continue;
+		}
+
 		match self.delete_own_media(sender, &mxc).await {
 			| Ok(true) => deleted = deleted.saturating_add(1),
 			| Ok(false) => {},
@@ -622,6 +637,97 @@ pub async fn delete_media_of_redacted(&self, redacter: &UserId, sender: &UserId,
 	}
 
 	deleted
+}
+
+/// Whether a file is still used where deleting a message shouldn't reach:
+/// the account's own picture, its account data (personal emoji and sticker
+/// packs), or the current state of a room it appeared in (a room's picture,
+/// a room's emoji pack). Those stay until changed there.
+#[implement(super::Service)]
+async fn media_in_use(&self, user: &UserId, mxc: &str) -> bool {
+	use ruma::events::AnyRawAccountDataEvent;
+
+	if self
+		.services
+		.profile
+		.avatar_url(user)
+		.await
+		.is_ok_and(|avatar| avatar.as_str() == mxc)
+	{
+		return true;
+	}
+
+	let in_account_data = self
+		.services
+		.account_data
+		.changes_since(None, user, 0, None)
+		.any(|event| {
+			let json = match &event {
+				| AnyRawAccountDataEvent::Global(raw) => raw.json().get(),
+				| AnyRawAccountDataEvent::Room(raw) => raw.json().get(),
+			};
+			futures::future::ready(json.contains(mxc))
+		})
+		.await;
+	if in_account_data {
+		return true;
+	}
+
+	let prefix = mxc_prefix(mxc);
+	let rooms: Vec<OwnedRoomId> = self
+		.mxc_rooms
+		.raw_keys_prefix(&prefix)
+		.ignore_err()
+		.ready_filter_map(|key| {
+			let room = std::str::from_utf8(key.get(prefix.len()..)?).ok()?;
+			OwnedRoomId::try_from(room).ok()
+		})
+		.collect()
+		.await;
+	for room in &rooms {
+		let in_state = self
+			.services
+			.state_accessor
+			.room_state_full_pdus(room)
+			.ignore_err()
+			.any(|pdu| futures::future::ready(pdu.content().get().contains(mxc)))
+			.await;
+		if in_state {
+			return true;
+		}
+	}
+
+	false
+}
+
+/// A message's attachment links: the file, its encrypted form, and its
+/// thumbnail. Links anywhere else in it (typed into the text, say) aren't
+/// what the message carries.
+fn attachments_in(content: &str) -> Vec<String> {
+	let Ok(value) = serde_json::from_str::<Value>(content) else {
+		return Vec::new();
+	};
+
+	let mut out: Vec<String> = Vec::new();
+	for path in [
+		&["url"][..],
+		&["file", "url"],
+		&["info", "thumbnail_url"],
+		&["info", "thumbnail_file", "url"],
+	] {
+		let link = path
+			.iter()
+			.try_fold(&value, |v, key| v.get(key))
+			.and_then(Value::as_str);
+		if let Some(link) = link
+			&& Mxc::try_from(link).is_ok()
+			&& !out.iter().any(|seen| seen == link)
+		{
+			out.push(link.to_owned());
+		}
+	}
+
+	out
 }
 
 /// Messages that carry a file, or could: everything a person posts.
