@@ -3495,8 +3495,8 @@
 #federate_admin_room = true
 
 # Sentry.io crash/panic reporting, performance monitoring/metrics, etc.
-# This is NOT enabled by default. tuwunel's default Sentry reporting
-# endpoint domain is `o4509498990067712.ingest.us.sentry.io`.
+# This is NOT enabled by default, and anoncat has no built-in endpoint:
+# reports only go to a `sentry_endpoint` you set yourself.
 #
 #sentry = false
 

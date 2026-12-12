@@ -45,6 +45,7 @@ use crate::Services;
 mod account_status;
 mod no_bot;
 mod clear_device_ips;
+mod coarsen_device_seen;
 mod clear_servername_status;
 mod clear_state_local_error_memos;
 mod conduit;
@@ -416,6 +417,8 @@ async fn migrate(services: &Services, foreign_lineage: bool) -> Result {
 
 	run_once(services, redactions::MARKER, restore_redactions).await?;
 	run_once(services, clear_device_ips::MARKER, clear_device_ips::clear_device_ips).await?;
+	run_once(services, coarsen_device_seen::MARKER, coarsen_device_seen::coarsen_device_seen)
+		.await?;
 	run_once(services, no_bot::MARKER, no_bot::no_bot).await?;
 
 	services.server.check_running()?;

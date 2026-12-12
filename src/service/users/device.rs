@@ -937,8 +937,9 @@ pub async fn remove_to_device_events<Until>(
 
 /// Records when a device was last seen.
 ///
-/// The time defaults to now. anoncat never records where a device connects
-/// from, and this drops any address an older version stored. The device list
+/// The time defaults to now and is kept only to the day. anoncat never records
+/// where a device connects from, and this drops any address an older version
+/// stored. The device list
 /// is not notified.
 #[implement(super::Service)]
 pub async fn update_device_last_seen(
@@ -1024,6 +1025,14 @@ where
 #[implement(super::Service)]
 #[tracing::instrument(level = "trace", skip(self, device))]
 async fn put_device_metadata(&self, user_id: &UserId, notify: bool, device: &Device) {
+	// anoncat keeps only the day a device was last seen, never the time, so
+	// stored activity can't be matched against network records.
+	let device = &Device {
+		last_seen_ts: device.last_seen_ts.map(last_seen_day),
+		last_seen_ip: None,
+		..device.clone()
+	};
+
 	let key = (user_id, &device.device_id);
 	self.db
 		.userdeviceid_metadata
@@ -1034,6 +1043,17 @@ async fn put_device_metadata(&self, user_id: &UserId, notify: bool, device: &Dev
 			.boxed() // Size firewall for device creation and rename callers.
 			.await;
 	}
+}
+
+/// Rounds a last-seen time down to the start of its day (UTC).
+#[must_use]
+pub fn last_seen_day(ts: MilliSecondsSinceUnixEpoch) -> MilliSecondsSinceUnixEpoch {
+	const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+	let ms = u64::from(ts.get());
+	MilliSecondsSinceUnixEpoch(
+		ruma::UInt::new_saturating(ms.saturating_sub(ms % DAY_MS)),
+	)
 }
 
 /// Get device metadata.

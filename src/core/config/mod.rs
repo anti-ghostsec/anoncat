@@ -4066,8 +4066,8 @@ pub struct Config {
 	pub federate_admin_room: bool,
 
 	/// Sentry.io crash/panic reporting, performance monitoring/metrics, etc.
-	/// This is NOT enabled by default. tuwunel's default Sentry reporting
-	/// endpoint domain is `o4509498990067712.ingest.us.sentry.io`.
+	/// This is NOT enabled by default, and anoncat has no built-in endpoint:
+	/// reports only go to a `sentry_endpoint` you set yourself.
 	#[serde(default)]
 	pub sentry: bool,
 
@@ -4075,7 +4075,7 @@ pub struct Config {
 	///
 	/// display: sensitive
 	/// default: ""
-	#[serde(default = "default_sentry_endpoint")]
+	#[serde(default)]
 	pub sentry_endpoint: Option<Url>,
 
 	/// Report your tuwunel server_name in Sentry.io crash reports and
@@ -6647,14 +6647,6 @@ fn default_argon2_m_cost() -> u32 { 19 * 1024 }
 fn default_argon2_t_cost() -> u32 { 2 }
 
 fn default_argon2_p_cost() -> u32 { 1 }
-
-fn default_sentry_endpoint() -> Option<Url> {
-	let url = "https://8994b1762a6a95af9502a7900edabc4c@o4509498990067712.ingest.us.sentry.io/4509498993213440"
-		.try_into()
-		.expect("default sentry url is invalid");
-
-	Some(url)
-}
 
 fn default_sentry_traces_sample_rate() -> f32 { 0.15 }
 
